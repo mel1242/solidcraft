@@ -190,48 +190,17 @@ pub fn quaternion_matrix(q: [f64; 4]) -> Option<Matrix> {
     if !norm.is_finite() || norm < MIN_QUATERNION {
         return None;
     }
-    let [w, x, y, z] = q.map(|v| v / norm);
-    let mut m = IDENTITY;
-    m[0][0] = 1.0 - 2.0 * (y * y + z * z);
-    m[0][1] = 2.0 * (x * y + z * w);
-    m[0][2] = 2.0 * (x * z - y * w);
-    m[1][0] = 2.0 * (x * y - z * w);
-    m[1][1] = 1.0 - 2.0 * (x * x + z * z);
-    m[1][2] = 2.0 * (y * z + x * w);
-    m[2][0] = 2.0 * (x * z + y * w);
-    m[2][1] = 2.0 * (y * z - x * w);
-    m[2][2] = 1.0 - 2.0 * (x * x + y * y);
-    Some(m)
+    Some(affine::from_axes(
+        affine::turn_axes(q.map(|v| v / norm)),
+        [0.0; 3],
+    ))
 }
 
 /// The unit quaternion `[w, x, y, z]`, `w` not negative, of the rotation in `m`'s linear part.
 #[must_use]
 pub fn matrix_quaternion(m: &Matrix) -> [f64; 4] {
-    let [[xx, xy, xz], [yx, yy, yz], [zx, zy, zz], _] = images(m);
-    // Four times the square of each component; the largest gives the one to divide by.
-    let squares = [
-        1.0 + xx + yy + zz,
-        1.0 + xx - yy - zz,
-        1.0 - xx + yy - zz,
-        1.0 - xx - yy + zz,
-    ];
-    let largest = squares.iter().copied().fold(0.0, f64::max);
-    let s = 2.0 * vector::non_negative_sqrt(largest);
-    if s <= 0.0 {
-        return [1.0, 0.0, 0.0, 0.0];
-    }
-    let q = if largest == squares[0] {
-        [s / 4.0, (yz - zy) / s, (zx - xz) / s, (xy - yx) / s]
-    } else if largest == squares[1] {
-        [(yz - zy) / s, s / 4.0, (xy + yx) / s, (xz + zx) / s]
-    } else if largest == squares[2] {
-        [(zx - xz) / s, (xy + yx) / s, s / 4.0, (yz + zy) / s]
-    } else {
-        [(xy - yx) / s, (xz + zx) / s, (yz + zy) / s, s / 4.0]
-    };
-    let norm = q.iter().map(|v| v * v).sum::<f64>().sqrt();
-    let sign = if q[0] < 0.0 { -1.0 } else { 1.0 };
-    q.map(|v| sign * v / norm)
+    let q = affine::turn_of(m);
+    if q[0] < 0.0 { q.map(|v| -v) } else { q }
 }
 
 /// The angles (radians) about X, Y and Z that, applied in that order, make the rotation in `m`'s
@@ -268,6 +237,74 @@ pub fn inverse(m: &Matrix) -> Option<Matrix> {
         .iter()
         .all(|v| v.is_finite())
         .then_some(out)
+}
+
+/// What of its parent's scale a placement takes, for a program that keeps the scales of the objects
+/// above one apart from their turns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScaleKept {
+    /// All of it, along the placement's own axes: it stretches the part as the part stood before
+    /// its own turn, so that a turned part of a stretched one is not skewed.
+    BeforeTurn,
+    /// The scale the parent has from those above it, along the placement's own axes, but not the
+    /// parent's own.
+    WithoutParents,
+}
+
+/// The scale an object has in the world, apart from the turns there: what the objects below it
+/// take, each as its [`ScaleKept`] says.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WorldScale {
+    whole: Matrix,
+    /// The object's own part of it.
+    own: [f64; 3],
+}
+
+impl WorldScale {
+    /// The world's own.
+    pub const NONE: Self = Self {
+        whole: IDENTITY,
+        own: [1.0; 3],
+    };
+
+    /// The placement below this object, as a usual one that the object's placement is applied
+    /// after, of a part that keeps its scale apart. `local` is the part's own placement, and
+    /// `turn` the rotation in it. `None` when this object is flat along an axis.
+    #[must_use]
+    pub fn placed(&self, local: &Matrix, turn: &Matrix, kept: ScaleKept) -> Option<Matrix> {
+        let taken = match kept {
+            ScaleKept::BeforeTurn => self.whole,
+            ScaleKept::WithoutParents => {
+                affine::concat(&inverse(&scale_matrix(self.own))?, &self.whole)
+            }
+        };
+        // In the world the part is to have its scale, the scale taken, its turn, then the turns
+        // above. The object's placement brings those turns and its scale, which is taken off first.
+        let out = [taken, *turn, inverse(&self.whole)?].iter().fold(
+            affine::concat(&linear(local), &inverse(turn)?),
+            |m, next| affine::concat(&m, next),
+        );
+        let out = affine::concat(&out, &affine::translation_of(images(local)[3]));
+        out.as_flattened()
+            .iter()
+            .all(|v| v.is_finite())
+            .then_some(out)
+    }
+
+    /// The world scale of the part placed at `local` (as [`WorldScale::placed`] gives it) below
+    /// this object, with the rotation `turn` and the scale `own` in its own placement.
+    #[must_use]
+    pub fn below(&self, local: &Matrix, turn: &Matrix, own: [f64; 3]) -> Self {
+        let whole = affine::concat(&linear(local), &self.whole);
+        let whole = inverse(turn).map_or(whole, |back| affine::concat(&whole, &back));
+        Self { whole, own }
+    }
+}
+
+/// `m` without its translation.
+const fn linear(m: &Matrix) -> Matrix {
+    let [x, y, z, _] = images(m);
+    affine::from_axes([x, y, z], [0.0; 3])
 }
 
 /// `m`, a map between points of an old frame, as the same map between points of the frame that
@@ -373,6 +410,52 @@ mod tests {
         close(&affine::concat(&m, &inverse(&m).unwrap()), &IDENTITY);
         close(&affine::concat(&inverse(&m).unwrap(), &m), &IDENTITY);
         assert_eq!(inverse(&scale_matrix([1.0, 0.0, 1.0])), None);
+    }
+
+    /// The two ways FBX has besides the usual one, worked out by hand: a parent 2 long along X with a
+    /// part turned a quarter about Z.
+    #[test]
+    fn a_kept_scale_stretches_a_turned_part_along_its_own_axes() {
+        let own = [2.0, 1.0, 1.0];
+        let shift = affine::translation_of([5.0, 0.0, 0.0]);
+        let parent = affine::concat(&scale_matrix(own), &shift);
+        let scale = WorldScale::NONE.below(&parent, &IDENTITY, own);
+        let turn = axis_turn(2, FRAC_PI_2);
+        let local = affine::concat(
+            &affine::concat(&scale_matrix([1.0, 3.0, 1.0]), &turn),
+            &affine::translation_of([1.0, 0.0, 0.0]),
+        );
+        let world = |scale: WorldScale, parent, kept| {
+            affine::concat(&scale.placed(&local, &turn, kept).unwrap(), parent)
+        };
+        // The origin is where the parent puts it, 1 along its stretched X: 5 + 2. Its own X, 1
+        // long, takes the parent's 2 and then points along Y; its Y is 3 long.
+        let at = [7.0, 0.0, 0.0];
+        let before = [[0.0, 2.0, 0.0], [-3.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+        let got = world(scale, &parent, ScaleKept::BeforeTurn);
+        close(&got, &affine::from_axes(before, at));
+        let without = [[0.0, 1.0, 0.0], [-3.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+        let got = world(scale, &parent, ScaleKept::WithoutParents);
+        close(&got, &affine::from_axes(without, at));
+        // A scale from further up is still taken, along the part's axes.
+        let top = scale_matrix([1.0, 1.0, 4.0]);
+        let above = WorldScale::NONE.below(&top, &IDENTITY, [1.0, 1.0, 4.0]);
+        let scale = above.below(&parent, &IDENTITY, own);
+        let deep = [[0.0, 1.0, 0.0], [-3.0, 0.0, 0.0], [0.0, 0.0, 4.0]];
+        let got = world(
+            scale,
+            &affine::concat(&parent, &top),
+            ScaleKept::WithoutParents,
+        );
+        close(&got, &affine::from_axes(deep, at));
+        // A part of the turned part takes the scale without the turn: 2 along X, then 3 along Y.
+        let below = WorldScale::NONE.below(&parent, &IDENTITY, own);
+        let placed = below.placed(&local, &turn, ScaleKept::BeforeTurn).unwrap();
+        let below = below.below(&placed, &turn, [1.0, 3.0, 1.0]);
+        close(&below.whole, &scale_matrix([2.0, 3.0, 1.0]));
+        let flat = scale_matrix([0.0, 1.0, 1.0]);
+        let flat = WorldScale::NONE.below(&flat, &IDENTITY, [0.0, 1.0, 1.0]);
+        assert_eq!(flat.placed(&local, &turn, ScaleKept::BeforeTurn), None);
     }
 
     #[test]

@@ -147,11 +147,11 @@ mod tests {
         let n = 90;
         let ring: Vec<[f64; 3]> = (0..=n)
             .map(|i| std::f64::consts::TAU * f64::from(i % n) / f64::from(n))
-            .map(|a| [10.0 * a.cos(), 10.0 * a.sin(), 0.0])
+            .map(|a| [10.0 * crate::det::cos(a), 10.0 * crate::det::sin(a), 0.0])
             .collect();
         let made = tube(&ring, 0.2, 6).unwrap();
         assert_eq!(made.1.len(), 90 * 6);
-        let section = 6.0 / 2.0 * 0.04 * (std::f64::consts::TAU / 6.0).sin();
+        let section = 6.0 / 2.0 * 0.04 * crate::det::sin(std::f64::consts::TAU / 6.0);
         let want = section * std::f64::consts::TAU * 10.0;
         assert!(closed(&made) && (volume(&made) / want - 1.0).abs() < 2e-3);
     }
