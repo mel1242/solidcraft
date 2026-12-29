@@ -107,6 +107,10 @@ impl Format {
     pub const GLB: Format = Format(&super::GLB_KIND);
     pub const SDF: Format = Format(&super::SDF_KIND);
     pub const MJCF: Format = Format(&super::MJCF_KIND);
+    pub const FBX: Format = Format(&super::fbx::KIND);
+    pub const BLEND: Format = Format(&super::blend::KIND);
+    pub const UNITY_PACKAGE: Format = Format(&super::unity::PACKAGE_KIND);
+    pub const UNITY_PROJECT: Format = Format(&super::unity::PROJECT_KIND);
     pub const USD: Format = Format(&super::usd::KIND);
     pub const RHINO: Format = Format(&super::rhino::KIND);
     /// Named so that `file.export` can say why it is not written yet.
@@ -124,6 +128,19 @@ impl Format {
     /// Whether an export of this kind takes the parameter `param` ([`WriteKind::takes`]).
     pub fn takes(self, param: &str) -> bool {
         self.0.takes.contains(&param)
+    }
+
+    /// The scene file of another 3D program it is, written by [`crate::scene_files`].
+    pub fn scene(self) -> Option<crate::scene_files::SceneFormat> {
+        use crate::scene_files::SceneFormat;
+        [
+            (Self::FBX, SceneFormat::Fbx),
+            (Self::BLEND, SceneFormat::Blender),
+            (Self::UNITY_PACKAGE, SceneFormat::UnityPackage),
+            (Self::UNITY_PROJECT, SceneFormat::UnityProject),
+        ]
+        .into_iter()
+        .find_map(|(format, scene)| (format == self).then_some(scene))
     }
 
     /// Whether only cadmpeg writes it.

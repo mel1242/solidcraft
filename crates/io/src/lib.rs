@@ -171,6 +171,7 @@ mod polygon;
 pub mod processes;
 pub mod safe_write;
 pub mod safe_zip;
+pub mod scene_files;
 pub mod sdf;
 mod sketch2d;
 pub mod step_links;

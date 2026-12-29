@@ -418,6 +418,7 @@ mod pulleys;
 #[cfg(test)]
 mod pulleys_tests;
 pub(crate) mod scan_align;
+mod scene_files;
 mod script;
 mod section;
 mod selection;
@@ -1142,6 +1143,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(parameters::COMMANDS.iter());
     v.extend(parameter_sweep::COMMANDS.iter());
     v.extend(file::COMMANDS.iter());
+    v.extend(scene_files::COMMANDS.iter());
     v.extend(file_library::COMMANDS.iter());
     v.extend(file_locks::COMMANDS.iter());
     v.extend(board_import::COMMANDS.iter());

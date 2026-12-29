@@ -870,6 +870,10 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
             vec![
                 row("export_glb", tr!(app, "file_menu.glb"), "", "export", shown),
                 row("export_usd", tr!(app, "file_menu.openusd"), "", "export", shown),
+                row("export_fbx", tr!(app, "file_menu.fbx"), "", "export", shown),
+                row("export_blend", tr!(app, "file_menu.blender"), "", "export", shown),
+                row("export_unity_package", tr!(app, "file_menu.unity_package"), "", "export", shown),
+                row("export_unity_project", tr!(app, "file_menu.unity_project"), "", "export", shown),
             ],
         ),
         sub(
@@ -1044,6 +1048,10 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
         "export_iges" => FileAction::Export("igs").run(app),
         "export_glb" => FileAction::Export("glb").run(app),
         "export_usd" => FileAction::Export("usd").run(app),
+        "export_fbx" => FileAction::Export("fbx").run(app),
+        "export_blend" => FileAction::Export("blend").run(app),
+        "export_unity_package" => FileAction::Export("unitypackage").run(app),
+        "export_unity_project" => FileAction::Export("unity-project").run(app),
         "export_json" => FileAction::Export("json").run(app),
         EXPORT_VISIBLE_ONLY => app.preferences.export_visible_only = !app.preferences.export_visible_only,
         "install" => {
@@ -1271,6 +1279,8 @@ pub(crate) fn export(app: &mut SolveApp, ext: &str) {
     match ext {
         // MJCF is saved as the usual `.xml`, which alone does not name the format.
         "mjcf" => export_as(app, "xml", Some("mjcf")),
+        // One file to save, so a `.zip` of the project's folder.
+        "unity-project" => export_as(app, "zip", Some("unity-project")),
         // SDF asks whether gravity pulls on the links first, then for the model's folder
         // (`dialogs_sdf`). The model is the assembly as a simulator moves it: a link per placement
         // and the joints between them (`kinematics`), every copy of a sub-assembly with its own.
@@ -1429,7 +1439,7 @@ fn export_with(app: &mut SolveApp, ext: &str, format: Option<&str>, sketch_curve
         } else {
             with_export_writer(app, format.as_deref().unwrap_or(&path), &mut params);
         }
-        // GLB only, and not read for the other formats.
+        // GLB and the scenes of other 3D programs, and not read for the other formats.
         params["hierarchy"] = json!(app.preferences.glb_export_hierarchy);
         // STEP only, and not read for the other formats (#31153).
         params["instance_suffix"] = json!(app.preferences.step_export_instance_suffix);
@@ -5592,6 +5602,10 @@ mod header_report_tests {
             "file.export_obj",
             "export_glb",
             "export_usd",
+            "export_fbx",
+            "export_blend",
+            "export_unity_package",
+            "export_unity_project",
             "file.export_urdf",
             "file.export_mjcf",
             "file.export_sdf",
@@ -5612,6 +5626,10 @@ mod header_report_tests {
             "file.export_view_dxf",
             "export_glb",
             "export_usd",
+            "export_fbx",
+            "export_blend",
+            "export_unity_package",
+            "export_unity_project",
             "file.export_urdf",
             "file.export_mjcf",
             "file.export_sdf",

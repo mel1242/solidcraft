@@ -25,6 +25,9 @@ design · **3** Save · **4** Export: meshes, STEP, a DXF of the view, URDF, JSO
 | 3MF, STL, OBJ | mesh bodies | yes |
 | glTF 2.0 (`.glb`, `.gltf` with its `.bin` files) | mesh bodies in the node tree's components, materials as appearances | `.glb`: placed bodies with their colours, metallic and roughness, in metres with Y up |
 | OpenUSD (`.usd`, `.usda`, `.usdc`, `.usdz`), through cadmpeg | mesh bodies in the prim tree's components, materials as appearances; with `geometry: "exact"`, its B-reps as B-rep bodies | each body's mesh, named, with its exact B-rep where cadmpeg's model holds it; looks with metallic, roughness and opacity; the component tree; in metres with Z up, or meshes only with Y up for viewers (`purpose: distribution`) |
+| FBX (`.fbx`, version 7, binary and text) | mesh bodies in the file's objects, materials as appearances | binary 7.4: placed bodies with their looks, in centimetres with Y up |
+| Blender (`.blend`, 2.80 to 5.x) | mesh bodies in the scene's objects, materials as appearances | a document for Blender 4.2 or later |
+| Unity package (`.unitypackage`), and `.unity` and `.prefab` files in their project | mesh bodies in the game objects, materials as appearances | the package, or a whole project as a `.zip` or a folder, for Unity 2022.3 or 6000.0 |
 | 3MF with face tags | as 3MF | each triangle tagged with its B-rep face, exact coordinates |
 | URDF | | the assembly as a robot: links with meshes, mass and inertia, joints from the assembly's joints |
 | DXF, SVG | into a sketch | sketches and flat patterns as DXF |
@@ -115,6 +118,15 @@ so a body with round faces is written as its mesh, at the export's Mesh quality,
 colour. A face's own colour is not written. The reply's warnings name each body this applies to.
 FreeCAD files cannot be exported yet: cadmpeg only writes back a FreeCAD file it read. Rhino export is
 not available in the browser yet.
+
+**File → Export → Scene** also writes files for Blender and Unity (`file.export`). **FBX** (`.fbx`) and
+**Blender** (`.blend`) hold an object for each component placement, with its bodies in it, and a material
+for each look. **Unity Package** (`.unitypackage`) holds the meshes, the materials and a prefab: import
+it in Unity with Assets › Import Package. Its materials are for the Built-in render pipeline, or for URP
+with `unity_pipeline: "universal"`. **Unity Project** is a small project to add in Unity Hub, with the
+same in its Assets folder: drag the prefab into a scene. It is saved as a `.zip` to unpack first;
+`file.export` with `format: "unity-project"` and a path that is no `.zip` writes the folder.
+`unity_version` is `2022.3` (the default) or `6000.0`. Glass is written as a see-through surface.
 
 An IGES file can hold only ASCII characters in names. In the name of a body or a sketch, any other
 character, such as `ä` or `板`, is written as `_`, and a number is added when another body or sketch already
@@ -248,7 +260,7 @@ removing the oldest first, in SolidCraft's data folder across updates. Preferenc
 **Reuse imports I've opened before** is on by default; turn it off to import every time,
 or use **Clear** beside it to remove cached imports without forgetting stand-up answers.
 
-Every imported file (STEP, IGES, 3MF, STL, OBJ, glTF or OpenUSD) comes in as a new component named after the
+Every imported file (STEP, IGES, 3MF, STL, OBJ, glTF, OpenUSD, FBX, Blender or Unity) comes in as a new component named after the
 file, so its bodies never mix with yours. A STEP assembly keeps its structure: its parts and
 sub-assemblies become nested components, and a part used several times is one component with an
 occurrence for each place. The imported assembly is rigid: moving its component moves everything,
@@ -289,6 +301,28 @@ and a stage that says Y is up (or says nothing, as OpenUSD then means Y) is turn
 constant display colour, become the body's appearance. Scaled or mirrored prims are baked into their
 meshes. Invisible prims, NURBS patches, B-rep with no mesh, curves, intrinsic shapes such as `Cube`,
 and references to other files are left out with a warning.
+
+An FBX, Blender or Unity file comes in the same way: its objects become nested components, and each
+visible mesh a mesh body for each material on it. A closed mesh that would be open when cut up by
+material stays one body, ready to print, in the look that covers most of it, with a warning. The file's
+own unit and axes are used. A Unity package or project brings in its scenes; one without a scene brings
+in its prefabs and models. Open a `.unity` or `.prefab` file where it is in its project, as it only names
+the models it shows; the ones inside its FBX files are read from there. Shape keys (blend shapes) are
+built at the weights the file has them at. Bones, animation, cameras and lights are left out, and a
+Blender object comes in without its modifiers: apply them in Blender first. A design has no place for
+images on a mesh, for texture coordinates or for hidden objects, so these are left out with a warning. To
+keep them, convert the file instead.
+
+`file.convert` writes one 3D file as another without opening it in the design. Between FBX, Blender, Unity,
+GLB and OBJ it keeps the meshes with their texture coordinates and colours, the shape keys, the materials
+with their images, the objects and the layers (Blender collections, FBX display layers and Unity layers),
+where the format written has them; the reply's `warnings` say what it has no place for. To STL, 3MF and the
+other formats it writes the meshes as the file shows them, ready to print. `shape_keys` sets shape keys
+first, by name:
+
+```sh
+solidcraft-cli exec file.convert '{"input": "face.fbx", "output": "face.3mf", "shape_keys": {"Smile": 1}}'
+```
 
 With the `geometry: "exact"` parameter (on the `doc.open` and `file.insert_mesh` commands, and the
 MCP tools that call them), an OpenUSD file comes in by its exact geometry instead, as a FreeCAD or

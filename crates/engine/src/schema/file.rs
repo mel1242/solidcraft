@@ -741,7 +741,7 @@ pub struct ExportParams {
     /// The file to write. A multi-file plugin writes a zip for a .zip ending, otherwise a folder.
     #[serde(default)]
     pub path: Option<String>,
-    /// The format: stl, stla, obj, osd, step, 3mf, 3mf-tagged, glb, usd, 3dm, urdf, mjcf, sdf or json,
+    /// The format: stl, stla, obj, osd, step, 3mf, 3mf-tagged, glb, usd, 3dm, fbx, blend, unitypackage, unity-project, urdf, mjcf, sdf or json,
     /// or a file name whose extension names it (a `.xml` path alone is not MJCF), or an installed
     /// exporter plugin as `plugin_id.entry` (`plugin.list`'s `exporters`). Default: from the path's
     /// extension; an extension SolidCraft does not write goes to the exporter plugin that claims it.
@@ -765,8 +765,8 @@ pub struct ExportParams {
     /// URDF, MJCF and SDF. Default: false, every body.
     #[serde(default)]
     pub visible_only: Option<bool>,
-    /// How closely the mesh follows curved faces (STL, OBJ, 3MF, GLB, OpenUSD, Rhino, URDF and
-    /// SDF). Default: standard.
+    /// How closely the mesh follows curved faces (STL, OBJ, 3MF, GLB, OpenUSD, Rhino, FBX, Blender,
+    /// Unity, URDF and SDF). Default: standard.
     #[serde(default)]
     pub quality: Option<MeshQualityParam>,
     /// Instead of `quality`, for the same formats: one chord tolerance for every body, in mm,
@@ -818,6 +818,15 @@ pub struct ExportParams {
     /// SolidCraft 0.40 did). Default: true. Not read for the other formats.
     #[serde(default)]
     pub hierarchy: Option<bool>,
+    /// Unity project only: the Unity version it opens in, `2022.3` (2022.3.22f1) or `6000.0`
+    /// (6000.0.67f1). Default: 2022.3. Not read for the other formats.
+    #[serde(default)]
+    pub unity_version: Option<UnityVersionParam>,
+    /// Unity package only: the render pipeline its materials are for, `built-in` (the Standard
+    /// shader) or `universal` (URP's Lit shader). Default: built-in. Not read for the other
+    /// formats: a Unity project is written for the Built-in pipeline.
+    #[serde(default)]
+    pub unity_pipeline: Option<UnityPipelineParam>,
     /// STEP assembly only: true, the default, keeps the `:1`, `:2`, ... occurrence index suffix on
     /// exported occurrence names; false strips the trailing `:n` suffix to preserve clean base
     /// names (#31153). Not read for the other formats.
@@ -1135,6 +1144,8 @@ impl<'de> Deserialize<'de> for ExportParams {
             flat_faces: None,
             curved_faces: None,
             hierarchy: None,
+            unity_version: None,
+            unity_pipeline: None,
             instance_suffix: None,
             solids: None,
             physics: None,
@@ -1378,6 +1389,8 @@ impl<'de> Deserialize<'de> for ExportParams {
             Some(Value::Bool(b)) => Some(*b),
             Some(_) => return Err(refuse("`hierarchy` must be true or false")),
         };
+        out.unity_version = unity_version(m.get("unity_version"), format).map_err(refuse::<D::Error>)?;
+        out.unity_pipeline = unity_pipeline(m.get("unity_pipeline"), format).map_err(refuse::<D::Error>)?;
         out.instance_suffix = match m.get("instance_suffix") {
             _ if !format.takes("instance_suffix") => None,
             None | Some(Value::Null) => None,
@@ -1385,6 +1398,52 @@ impl<'de> Deserialize<'de> for ExportParams {
             Some(_) => return Err(refuse("`instance_suffix` must be true or false")),
         };
         Ok(out)
+    }
+}
+
+/// The Unity version a project is written for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum UnityVersionParam {
+    #[serde(rename = "2022.3")]
+    V2022_3,
+    #[serde(rename = "6000.0")]
+    V6000_0,
+}
+
+/// The render pipeline a Unity package's materials are for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum UnityPipelineParam {
+    BuiltIn,
+    Universal,
+}
+
+/// `unity_version` as `file.export` and `file.convert` read it: `None` when it is not given or the
+/// format takes none.
+///
+/// # Errors
+/// It is another version than the two.
+pub fn unity_version(value: Option<&Value>, format: Format) -> Result<Option<UnityVersionParam>, String> {
+    choice(value, format.takes("unity_version"), "unity_version", &[("2022.3", UnityVersionParam::V2022_3), ("6000.0", UnityVersionParam::V6000_0)])
+}
+
+/// `unity_pipeline`, read as [`unity_version`] is.
+///
+/// # Errors
+/// It is another pipeline than the two.
+pub fn unity_pipeline(value: Option<&Value>, format: Format) -> Result<Option<UnityPipelineParam>, String> {
+    let known = [("built-in", UnityPipelineParam::BuiltIn), ("universal", UnityPipelineParam::Universal)];
+    choice(value, format.takes("unity_pipeline"), "unity_pipeline", &known)
+}
+
+fn choice<T: Copy>(value: Option<&Value>, read: bool, key: &str, known: &[(&str, T)]) -> Result<Option<T>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(_) if !read => Ok(None),
+        Some(v) => match known.iter().find(|(name, _)| v.as_str() == Some(name)) {
+            Some((_, choice)) => Ok(Some(*choice)),
+            None => Err(format!("`{key}` must be {}, not {v}", known.iter().map(|k| k.0).collect::<Vec<_>>().join(" or "))),
+        },
     }
 }
 

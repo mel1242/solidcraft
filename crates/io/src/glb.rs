@@ -320,15 +320,18 @@ fn run_mesh_job(
 /// Without `opts.hierarchy` every body is written in the world under the root, by its world
 /// name. `name` names the scene.
 pub fn export_glb(doc: &Document, model: &ModelState, world: &ModelState, bodies: &[String], name: &str, opts: &GlbOptions) -> Result<Vec<u8>> {
-    export_glb_with(doc, model, world, bodies, name, opts, |jobs, quality| {
-        if jobs.len() <= 1 {
-            return jobs.iter().map(|job| run_mesh_job(job, quality, display_mesh_at)).collect();
-        }
-        solidcraft_kernel::map_on_threads(jobs, crate::EXPORT_THREADS, |job| run_mesh_job(job, quality, display_mesh_at))
-            .into_iter()
-            .map(|r| r.unwrap_or_else(|| Err(IoError::Invalid("GLB mesh worker failed".into()))))
-            .collect()
-    })
+    export_glb_with(doc, model, world, bodies, name, opts, mesh_on_threads)
+}
+
+/// Runs the mesh jobs, several at once where there are several.
+fn mesh_on_threads(jobs: &[MeshJob<'_>], quality: MeshQuality) -> Result<Vec<Mesh>> {
+    if jobs.len() <= 1 {
+        return jobs.iter().map(|job| run_mesh_job(job, quality, display_mesh_at)).collect();
+    }
+    solidcraft_kernel::map_on_threads(jobs, crate::EXPORT_THREADS, |job| run_mesh_job(job, quality, display_mesh_at))
+        .into_iter()
+        .map(|r| r.unwrap_or_else(|| Err(IoError::Invalid("GLB mesh worker failed".into()))))
+        .collect()
 }
 
 /// The export path with a mesher supplied, so tests can count and reorder tessellations.
@@ -354,6 +357,27 @@ fn export_glb_with(
     opts: &GlbOptions,
     mesh_jobs: impl FnOnce(&[MeshJob<'_>], MeshQuality) -> Result<Vec<Mesh>>,
 ) -> Result<Vec<u8>> {
+    let (tree, bodies, materials) = parts_with(doc, model, world, bodies, opts, mesh_jobs)?;
+    glb(name, &tree, &bodies, &materials)
+}
+
+/// What a GLB of the design would hold, for another scene format ([`crate::scene_files`]): its
+/// occurrences' nodes, its bodies and their materials.
+pub(crate) fn design_parts(doc: &Document, model: &ModelState, world: &ModelState, bodies: &[String], opts: &GlbOptions) -> Result<Parts> {
+    parts_with(doc, model, world, bodies, opts, mesh_on_threads)
+}
+
+/// The occurrence nodes, bodies and materials of an export.
+type Parts = (Vec<GlbNode>, Vec<GlbBody>, Vec<GlbMaterial>);
+
+fn parts_with(
+    doc: &Document,
+    model: &ModelState,
+    world: &ModelState,
+    bodies: &[String],
+    opts: &GlbOptions,
+    mesh_jobs: impl FnOnce(&[MeshJob<'_>], MeshQuality) -> Result<Vec<Mesh>>,
+) -> Result<Parts> {
     let _span = solidcraft_profile::span("io", "export_glb");
     let sel = selected(world, bodies)?;
     // Each placed body's definition, owner and occurrence path, by its world name.
@@ -493,7 +517,7 @@ fn export_glb_with(
         total = add_to_budget(total, &body)?;
         out.push(body);
     }
-    glb(name, &tree.nodes, &out, &materials)
+    Ok((tree.nodes, out, materials))
 }
 
 /// A body's arrays as they go in the binary chunk, checked: positions (mm, f32), unit normals

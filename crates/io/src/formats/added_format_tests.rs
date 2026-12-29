@@ -169,7 +169,9 @@ fn a_name_means_one_kind_of_file() {
     assert_eq!(
         kinds,
         [
+            "Blend: blend",
             "Design: json sc scasm scprt solidcraft",
+            "Fbx: fbx",
             "FreeCad: fcstd",
             "Glb: glb",
             "Iges: iges igs",
@@ -183,6 +185,8 @@ fn a_name_means_one_kind_of_file() {
             "StlBinary: stl",
             "ThreeMf: 3mf",
             "ThreeMfTagged: 3mf-tagged",
+            "UnityPackage: unitypackage",
+            "UnityProject: unity-project",
             "Urdf: urdf",
             "Usd: usd usda usdc usdz",
         ]

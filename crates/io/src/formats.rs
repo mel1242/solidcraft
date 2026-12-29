@@ -10,10 +10,12 @@
 //!
 //! A format that is written lists its kinds of file ([`WriteKind`]), each with its writer
 //! ([`FormatWriter`]); [`Format`] is the one a caller named. Formats written from the whole design
-//! (URDF, SDF, MJCF, GLB, OpenUSD, Rhino) are written by the export command, which has it.
+//! (URDF, SDF, MJCF, GLB, OpenUSD, Rhino, FBX, Blender, Unity) are written by the export command, which has it.
 
+mod blend;
 mod creo;
 mod e57;
+mod fbx;
 mod freecad;
 mod gltf;
 mod iges;
@@ -23,11 +25,13 @@ mod pcd;
 mod ply;
 mod read;
 mod rhino;
+mod scene;
 mod step;
 mod step_xml;
 mod stl;
 mod text_points;
 mod threemf;
+mod unity;
 mod usd;
 mod write;
 
@@ -532,6 +536,11 @@ pub static FORMATS: &[&FormatSpec] = &[
     &gltf::FORMAT,
     &GLB,
     &usd::FORMAT,
+    &fbx::FORMAT,
+    &blend::FORMAT,
+    &unity::PACKAGE,
+    &unity::ASSET,
+    &unity::PROJECT,
     &ply::FORMAT,
     &pcd::FORMAT,
     &e57::FORMAT,
@@ -652,8 +661,10 @@ fn extensions_where(native: bool, keep: impl Fn(ImportTarget) -> bool) -> Vec<&'
 /// The Open dialog's filter groups beyond the leading "everything importable" one:
 /// (English label, lower-case extensions). Hosts add the case variants their dialogs need.
 pub fn import_filters(native: bool) -> Vec<(String, Vec<&'static str>)> {
-    // An OpenUSD scene is read as meshes, but it is its own kind of file to most people.
-    let is_mesh = |f: &FormatSpec| f.id != "usd" && f.import.as_ref().is_some_and(|i| i.target == ImportTarget::Mesh);
+    // An OpenUSD scene is read as meshes, but it is its own kind of file to most people, and so are
+    // other programs' scenes.
+    let is_scene = |f: &FormatSpec| matches!(f.id, "fbx" | "blend" | "unitypackage" | "unity-asset");
+    let is_mesh = |f: &FormatSpec| f.id != "usd" && !is_scene(f) && f.import.as_ref().is_some_and(|i| i.target == ImportTarget::Mesh);
     let meshes = importable(native).filter(|f| is_mesh(f)).map(|f| f.label).collect::<Vec<_>>().join(", ");
     let meshes = format!("Mesh ({meshes})");
     let mut groups: Vec<(String, Vec<&'static str>)> = Vec::new();
@@ -678,6 +689,7 @@ pub fn import_filters(native: bool) -> Vec<(String, Vec<&'static str>)> {
             ImportTarget::Brep => add(f.label, f.extensions),
             ImportTarget::Kicad => add(f.label, f.extensions),
             ImportTarget::Mesh if is_mesh(f) => add(&meshes, f.extensions),
+            ImportTarget::Mesh if is_scene(f) => add("3D scene (FBX, Blender, Unity)", f.extensions),
             ImportTarget::Mesh => add(f.label, f.extensions),
             ImportTarget::PointCloud => add("Point cloud (PLY, PCD, E57, XYZ, PTS, ASC)", f.extensions),
             ImportTarget::Sketch => add("Sketch drawings (DXF, SVG)", f.extensions),
@@ -912,6 +924,7 @@ mod tests {
         assert_eq!(find("Creo"), vec!["prt", "asm"]);
         assert_eq!(find("Mesh (STL, 3MF, OBJ, SprutCAM OSD, glTF)"), vec!["stl", "3mf", "obj", "osd", "glb", "gltf"]);
         assert_eq!(find("OpenUSD"), vec!["usd", "usda", "usdc", "usdz"]);
+        assert_eq!(find("3D scene (FBX, Blender, Unity)"), vec!["fbx", "blend", "unitypackage", "prefab", "unity"]);
         assert_eq!(find("Point cloud (PLY, PCD, E57, XYZ, PTS, ASC)"), vec!["ply", "pcd", "e57", "xyz", "pts", "asc"]);
         assert_eq!(find("Sketch drawings (DXF, SVG)"), vec!["dxf", "svg"]);
         assert!(import_filters(false).iter().all(|(l, _)| *l != "FreeCAD and Rhino" && *l != "Creo"));

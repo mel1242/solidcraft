@@ -199,6 +199,7 @@ pub mod routes;
 pub mod save;
 pub mod save_mesh;
 pub mod scan_align;
+pub mod scene_files;
 pub mod section;
 pub mod select;
 pub mod selection;

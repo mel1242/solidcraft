@@ -1,0 +1,58 @@
+{
+  "en": {
+    "file_menu.fbx": "FBX…",
+    "file_menu.blender": "Blender…",
+    "file_menu.unity_package": "Unity Package…",
+    "file_menu.unity_project": "Unity Project…",
+    "cmd.file.convert": "Convert 3D File"
+  },
+  "ja": {
+    "file_menu.fbx": "FBX…",
+    "file_menu.blender": "Blender…",
+    "file_menu.unity_package": "Unity パッケージ…",
+    "file_menu.unity_project": "Unity プロジェクト…",
+    "cmd.file.convert": "3D ファイルを変換"
+  },
+  "ar": {
+    "file_menu.fbx": "FBX…",
+    "file_menu.blender": "Blender…",
+    "file_menu.unity_package": "حزمة Unity…",
+    "file_menu.unity_project": "مشروع Unity…",
+    "cmd.file.convert": "تحويل ملف ثلاثي الأبعاد"
+  },
+  "he": {
+    "file_menu.fbx": "FBX…",
+    "file_menu.blender": "Blender…",
+    "file_menu.unity_package": "חבילת Unity…",
+    "file_menu.unity_project": "פרויקט Unity…",
+    "cmd.file.convert": "המרת קובץ תלת-ממד"
+  },
+  "vi": {
+    "file_menu.fbx": "FBX…",
+    "file_menu.blender": "Blender…",
+    "file_menu.unity_package": "Gói Unity…",
+    "file_menu.unity_project": "Dự án Unity…",
+    "cmd.file.convert": "Chuyển đổi tệp 3D"
+  },
+  "zh": {
+    "file_menu.fbx": "FBX…",
+    "file_menu.blender": "Blender…",
+    "file_menu.unity_package": "Unity 资源包…",
+    "file_menu.unity_project": "Unity 项目…",
+    "cmd.file.convert": "转换三维文件"
+  },
+  "de": {
+    "file_menu.fbx": "FBX…",
+    "file_menu.blender": "Blender…",
+    "file_menu.unity_package": "Unity-Paket…",
+    "file_menu.unity_project": "Unity-Projekt…",
+    "cmd.file.convert": "3D-Datei umwandeln"
+  },
+  "ko": {
+    "file_menu.fbx": "FBX…",
+    "file_menu.blender": "Blender…",
+    "file_menu.unity_package": "Unity 패키지…",
+    "file_menu.unity_project": "Unity 프로젝트…",
+    "cmd.file.convert": "3D 파일 변환"
+  }
+}
