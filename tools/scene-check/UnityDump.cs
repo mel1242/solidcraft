@@ -31,7 +31,8 @@ public static class UnityDump
         Dump(args[args.IndexOf("-model") + 1], args[args.IndexOf("-out") + 1]);
     }
 
-    static void Dump(string asset, string output)
+    // Writes what Unity made of `asset`, a model or a prefab, to the file `output`.
+    public static void Dump(string asset, string output)
     {
         AssetDatabase.ImportAsset(asset, ImportAssetOptions.ForceSynchronousImport);
         var root = AssetDatabase.LoadAssetAtPath<GameObject>(asset);
@@ -46,9 +47,10 @@ public static class UnityDump
             var renderer = t.GetComponent<Renderer>();
             var shared = renderer != null ? renderer.sharedMaterials : new Material[0];
             foreach (var m in shared) if (m != null && !materials.Contains(m)) materials.Add(m);
-            var shown = t.gameObject.activeInHierarchy && (renderer == null || renderer.enabled);
+            var shown = Active(t) && (renderer == null || renderer.enabled);
             var keys = new List<string>();
-            for (var i = 0; mesh != null && i < mesh.blendShapeCount; i++) keys.Add(Text(mesh.GetBlendShapeName(i)));
+            for (var i = 0; mesh != null && i < mesh.blendShapeCount; i++)
+                keys.Add(Shape(mesh, i, t.localToWorldMatrix, skinned != null ? skinned.GetBlendShapeWeight(i) : 0f));
             objects.Add(
                 "{\"id\":" + t.GetInstanceID() + ",\"name\":" + Text(t.name)
                 + ",\"parent\":" + (t.parent != null ? t.parent.GetInstanceID().ToString() : "null")
@@ -67,6 +69,32 @@ public static class UnityDump
             "{\"program\":" + Text("Unity " + Application.unityVersion) + ",\"frame\":\"unity\",\"objects\":["
             + string.Join(",\n", objects) + "],\"materials\":[" + string.Join(",\n", looks) + "]}");
         Debug.Log(output + ": " + objects.Count + " objects, " + looks.Count + " materials");
+    }
+
+    // An asset is in no scene, so whether it would be active there is worked out from its parents.
+    static bool Active(Transform t)
+    {
+        for (; t != null; t = t.parent) if (!t.gameObject.activeSelf) return false;
+        return true;
+    }
+
+    // A blend shape: its weight as the object shows it, and each place it moves with how far, in the
+    // world, at full weight.
+    static string Shape(Mesh mesh, int shape, Matrix4x4 world, float weight)
+    {
+        var points = mesh.vertices;
+        var moves = new Vector3[mesh.vertexCount];
+        mesh.GetBlendShapeFrameVertices(shape, mesh.GetBlendShapeFrameCount(shape) - 1, moves, null, null);
+        var text = new List<string>();
+        for (var i = 0; i < moves.Length; i++)
+        {
+            if (moves[i] == Vector3.zero) continue;
+            var place = world.MultiplyPoint3x4(points[i]);
+            var move = world.MultiplyVector(moves[i]);
+            text.Add("[" + List(place.x, place.y, place.z) + "," + List(move.x, move.y, move.z) + "]");
+        }
+        return "{\"name\":" + Text(mesh.GetBlendShapeName(shape)) + ",\"weight\":" + Number(weight / 100f)
+            + ",\"moved\":[" + string.Join(",", text) + "]}";
     }
 
     static string Triangles(Mesh mesh, Matrix4x4 world, Material[] shared)

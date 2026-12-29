@@ -44,6 +44,7 @@ class Object:
         self.normals = np.zeros((0, 3, 3))
         self.uvs = None
         self.slots = []
+        self.keys = None  # (name, weight, moved places with their moves), when the file read says
 
 
 def read_glb(path):
@@ -146,6 +147,11 @@ def read_dump(path):
             if all(r[2] is not None for r in rows):
                 found.uvs = np.array([r[2] for r in rows], float).reshape(-1, 3, 2)
             found.slots = [t[1] for t in o["triangles"]]
+        found.keys = [
+            (k["name"], k["weight"], np.array(k["moved"], float).reshape(-1, 2, 3) @ flip.T * size)
+            for k in o.get("shape_keys", [])
+            if isinstance(k, dict)
+        ]
         objects.append(found)
     for o in objects:
         o.parent = at.get(o.parent)
@@ -355,6 +361,34 @@ def main():
     report.say("mesh", wrong, f"{len(shapes)} meshes, {triangles} triangles in the same places{also}")
     report.say("normals", surfaces, f"at most {bent:.2g} degrees apart")
     report.say("texture coordinates", uvs, f"{sum(x.uvs is not None for _, x, _ in shapes)} meshes have them, at most {uv_far:.2g} apart")
+
+    wrong, counted, far, weights = [], 0, 0.0, []
+    for p, x, y in shapes:
+        if x.keys is None or y.keys is None:
+            continue
+        if [k[0] for k in x.keys] != [k[0] for k in y.keys]:
+            wrong.append(f"{p}: {[k[0] for k in x.keys]} and {[k[0] for k in y.keys]}")
+            continue
+        for (name, weight, mine), (_, other, his) in zip(x.keys, y.keys):
+            counted += 1
+            if abs(weight - other) > 1e-4:
+                weights.append(f"{p}, {name}: {weight:.3g} and {other:.3g}")
+            if not len(mine) or not len(his):
+                if len(mine) != len(his):
+                    wrong.append(f"{p}, {name}: moves {len(mine)} and {len(his)} points")
+                continue
+            # A place has a point for each normal and coordinate there in some programs, so both ways.
+            for a, b in ((mine, his), (his, mine)):
+                index, apart = closest(a[:, 0], b[:, 0])
+                d = max(float(apart.max()), float(np.linalg.norm(a[:, 1] - b[index, 1], axis=1).max()))
+                far = max(far, d)
+                if d > near:
+                    wrong.append(f"{p}, {name}: a point is moved {d:.3g} mm away from where it should be")
+                    break
+    if any(x.keys is not None and y.keys is not None for _, x, y in shapes):
+        report.say("shape keys", wrong, f"{counted} of them, at most {far:.2g} mm apart")
+        # Some programs show a model at rest whatever its file says, so this is told and not counted.
+        report.lines += ["      shown at other weights: " + "; ".join(weights)] if weights else []
 
     values, used = [], {s for _, x, _ in shapes for s in x.slots if s}
     for name in sorted(used):

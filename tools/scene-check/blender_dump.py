@@ -75,6 +75,22 @@ def triangles(object):
     return out
 
 
+def shape_keys(object):
+    """Each shape key: its weight, and each point it moves with how far, in the world, at full weight."""
+    if object.type != "MESH" or not object.data.shape_keys:
+        return []
+    world = object.matrix_world
+    turn = world.to_3x3()
+    out = []
+    for key in object.data.shape_keys.key_blocks[1:]:
+        moved = []
+        for point, start, end in zip(object.data.vertices, key.relative_key.data, key.data):
+            if (move := end.co - start.co).length > 0:
+                moved.append([[c * MM for c in world @ point.co], [c * MM for c in turn @ move]])
+        out.append({"name": key.name, "weight": key.value, "moved": moved})
+    return out
+
+
 def main():
     args = sys.argv[sys.argv.index("--") + 1 :]
     path, out = args[0], args[1]
@@ -98,7 +114,7 @@ def main():
                 "shown": shown[object.name],
                 "mesh": object.data.name if object.type == "MESH" else None,
                 "points": len(object.data.vertices) if object.type == "MESH" else 0,
-                "shape_keys": [k.name for k in object.data.shape_keys.key_blocks[1:]] if object.type == "MESH" and object.data.shape_keys else [],
+                "shape_keys": shape_keys(object),
                 "triangles": triangles(object) if object.type == "MESH" else [],
             }
         )
