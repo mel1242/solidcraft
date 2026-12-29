@@ -60,26 +60,25 @@ impl Buffers {
         self.accessor(fields)
     }
 
-    /// Displacements of the few vertices that move.
+    /// Displacements of the few vertices that move. Where none does, the first is said to move by
+    /// nothing: many readers refuse an accessor that names no data at all.
     fn moved(&mut self, count: usize, moved: &[(u32, [f32; 3])]) -> usize {
+        let moved = if moved.is_empty() { &[(0, [0.0; 3])] } else { moved };
         let offsets: Vec<[f32; 3]> = moved.iter().map(|m| m.1).collect();
         let (mut low, mut high) = extent(&offsets);
         if moved.len() < count {
             (low, high) = (low.map(|v| v.min(0.0)), high.map(|v| v.max(0.0)));
         }
-        let mut fields = json!({"componentType": FLOAT, "count": count, "type": "VEC3", "min": low, "max": high});
-        if moved.is_empty() {
-            (fields["min"], fields["max"]) = (json!([0.0, 0.0, 0.0]), json!([0.0, 0.0, 0.0]));
-        } else {
-            let places: Vec<u8> = moved.iter().flat_map(|m| m.0.to_le_bytes()).collect();
-            let (places, values) = (self.view(&places), self.view(&bytes(&offsets)));
-            fields["sparse"] = json!({
+        let places: Vec<u8> = moved.iter().flat_map(|m| m.0.to_le_bytes()).collect();
+        let (places, values) = (self.view(&places), self.view(&bytes(&offsets)));
+        self.accessor(json!({
+            "componentType": FLOAT, "count": count, "type": "VEC3", "min": low, "max": high,
+            "sparse": {
                 "count": moved.len(),
                 "indices": {"bufferView": places, "componentType": UINT},
                 "values": {"bufferView": values},
-            });
-        }
-        self.accessor(fields)
+            },
+        }))
     }
 }
 
@@ -456,9 +455,14 @@ mod tests {
             // Four vertices a face: each corner has its own normal and coordinates.
             assert_eq!(accessor(&part["attributes"]["POSITION"])["count"], 12);
             assert!(part["attributes"]["TEXCOORD_1"].is_u64() && part["attributes"]["COLOR_0"].is_u64());
-            moved += accessor(&part["targets"][0]["POSITION"])["sparse"]["count"].as_u64().unwrap_or(0);
+            let target = accessor(&part["targets"][0]["POSITION"]);
+            if target["min"] != target["max"] {
+                moved += target["sparse"]["count"].as_u64().unwrap();
+            }
         }
         assert_eq!(moved, 3);
+        // Every accessor names its data, those of keys that move nothing in a primitive too.
+        assert!(doc["accessors"].as_array().unwrap().iter().all(|a| a["bufferView"].is_u64() || a["sparse"].is_object()));
         let red = &doc["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"]["extensions"]["KHR_texture_transform"];
         // V' = 4 v + 0.5 upwards is 4 v - 3.5 downwards.
         assert_eq!((red["scale"].clone(), red["offset"].clone()), (json!([2.0, 4.0]), json!([0.25, -3.5])));

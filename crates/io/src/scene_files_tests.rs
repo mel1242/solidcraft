@@ -88,6 +88,17 @@ fn every_scene_format_brings_the_box_in_where_it_is() {
     }
 }
 
+/// A GLB with shape keys, one of which moves nothing in the grey part, opens here too.
+#[test]
+fn a_glb_with_shape_keys_opens() {
+    let mut scene = scene();
+    scene.meshes[0].keys.push(ShapeKey { name: "Corner".into(), offsets: vec![(0, [-1.0, 0.0, 0.0])], weight: 0.0 });
+    let (files, _) = write(&scene, SceneFormat::Glb, "store", &WriteOptions::default()).unwrap();
+    let options = crate::formats::ReadOptions::default();
+    let read = crate::formats::read_mesh(&files[0].1, "store.glb", &options, &mut nothing).unwrap();
+    assert!(read.import.looks.iter().flatten().any(|l| l.name == "Grey"));
+}
+
 /// Parts that are open anyway, or closed on their own, are a body for each material.
 #[test]
 fn a_mesh_is_cut_up_by_material_when_that_opens_nothing() {
