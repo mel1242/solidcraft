@@ -162,10 +162,13 @@ fn unzipped(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>> {
     let most = limits::Kind::Step.limit();
     let limits = safe_zip::Limits { max_entries: MAX_FILES, max_entry_bytes: most, max_total_bytes: most.saturating_mul(4) };
     let zip = safe_zip::read(bytes, limits).map_err(|e| IoError::Invalid(e.to_string()))?;
-    // The project may be in a folder of the archive.
-    let inside = zip.iter().find_map(|f| f.path.find("Assets/").filter(|at| *at == 0 || f.path.as_bytes().get(at - 1) == Some(&b'/')));
-    let Some(at) = inside else {
+    // The project may be in a folder of the archive, whose own name may end as this one's.
+    let above = |path: &str| {
+        let mut folders = path.match_indices("Assets/").filter_map(|(at, _)| path.get(..at));
+        folders.find(|above| above.is_empty() || above.ends_with('/')).map(str::to_string)
+    };
+    let Some(above) = zip.iter().find_map(|f| above(&f.path)) else {
         return Err(IoError::Invalid("this .zip holds no Unity project: it has no Assets folder".into()));
     };
-    Ok(zip.into_iter().filter_map(|f| Some((f.path.get(at..)?.to_string(), f.bytes))).collect())
+    Ok(zip.into_iter().filter_map(|f| Some((f.path.strip_prefix(&above)?.to_string(), f.bytes))).collect())
 }

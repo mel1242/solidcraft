@@ -4,10 +4,9 @@
 //!
 //! A design's own GLB export is solidcraft-io's; this one writes what a scene file holds.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cad_geom::affine;
-use cad_geom::det::DetMath;
 use serde_json::{Map as Fields, Value, json};
 use solidcraft_color::srgb;
 
@@ -117,17 +116,22 @@ pub fn write(scene: &Scene, split: Split<'_>, up: Up) -> Result<(Vec<u8>, Vec<St
         Up::Y => Frame::Y_UP,
         Up::Z => Frame::BLENDER,
     };
-    let scene = scene.clone().in_frame(&frame.from_scene())?;
+    // The format has no layers, so what one hides says so itself.
+    let scene = scene.clone().hidden_without_layers().in_frame(&frame.from_scene())?;
     let mut notes = Vec::new();
     let mut buffers = Buffers::default();
     let (images, textures) = images(&scene, &mut buffers, &mut notes);
     let mut used = Vec::new();
+    let mut looks = Looks::of(&scene);
     // A mesh holds its materials here, so one shown with others is written again.
     let mut meshes: Vec<Value> = Vec::new();
     let mut places: HashMap<(usize, Vec<Option<usize>>), usize> = HashMap::new();
     let mut nodes = Vec::with_capacity(scene.nodes.len());
     let mut children: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     let mut roots = Vec::new();
+    let parents: BTreeSet<usize> = scene.nodes.iter().filter_map(|n| n.parent).collect();
+    // The nodes added below others, whose places come after all of the scene's.
+    let mut alone: Vec<Fields<String, Value>> = Vec::new();
     for (i, node) in scene.nodes.iter().enumerate() {
         match node.parent {
             Some(parent) => children.entry(parent).or_default().push(i),
@@ -138,21 +142,39 @@ pub fn write(scene: &Scene, split: Split<'_>, up: Up) -> Result<(Vec<u8>, Vec<St
         if node.local != affine::IDENTITY {
             fields.insert("matrix".into(), json!(node.local.as_flattened()));
         }
-        if !node.visible {
+        let mut hide = |fields: &mut Fields<String, Value>| {
             fields.insert("extensions".into(), json!({"KHR_node_visibility": {"visible": false}}));
             used.push("KHR_node_visibility");
-        }
-        if let Some(mesh) = node.mesh.and_then(|m| scene.meshes.get(m)) {
+        };
+        // A mesh of no faces has nothing to write, and the format takes no empty mesh.
+        if let Some(mesh) = node.mesh.and_then(|m| scene.meshes.get(m)).filter(|m| m.face_count() > 0) {
             let key = (node.mesh.unwrap_or(0), node.slots.clone());
             let next = meshes.len();
             let at = *places.entry(key).or_insert(next);
             if at == next {
-                meshes.push(write_mesh(mesh, &node.slots, split, &mut buffers));
+                let materials: Vec<Option<usize>> =
+                    node.slots.iter().map(|slot| slot.and_then(|m| Some(looks.place(m, scene.materials.get(m)?, mesh)))).collect();
+                meshes.push(write_mesh(mesh, &materials, split, &mut buffers));
             }
-            fields.insert("mesh".into(), json!(at));
+            // A hidden object hides what is below it, so a mesh that is hidden alone gets one.
+            if node.visible && !node.drawn && parents.contains(&i) {
+                let mut own = Fields::from_iter([("name".to_string(), json!(node.name)), ("mesh".to_string(), json!(at))]);
+                hide(&mut own);
+                children.entry(i).or_default().push(scene.nodes.len() + alone.len());
+                alone.push(own);
+            } else {
+                fields.insert("mesh".into(), json!(at));
+                if !node.drawn {
+                    hide(&mut fields);
+                }
+            }
+        }
+        if !node.visible {
+            hide(&mut fields);
         }
         nodes.push(fields);
     }
+    nodes.extend(alone);
     if meshes.is_empty() {
         return Err(Error::Invalid("there is no mesh to write".into()));
     }
@@ -161,8 +183,11 @@ pub fn write(scene: &Scene, split: Split<'_>, up: Up) -> Result<(Vec<u8>, Vec<St
             node.insert("children".into(), json!(list));
         }
     }
-    let layers = |m: &Map| layer(&scene, m);
-    let materials: Vec<Value> = scene.materials.iter().map(|m| write_material(m, &textures, layers, &mut used, &mut notes)).collect();
+    let materials = looks.list.iter().filter_map(|(m, layers)| Some((scene.materials.get(*m)?, layers)));
+    let materials: Vec<Value> = materials.map(|(m, layers)| write_material(m, layers, &textures, &mut used, &mut notes)).collect();
+    // One written for several meshes says what it lost once.
+    let mut said = BTreeSet::new();
+    notes.retain(|note| said.insert(note.clone()));
     let mut document = json!({
         "asset": {"version": "2.0", "generator": concat!("SolidCraft ", env!("CARGO_PKG_VERSION"))},
         "scene": 0,
@@ -230,10 +255,43 @@ fn images(scene: &Scene, buffers: &mut Buffers, notes: &mut Vec<String>) -> (Vec
     (images, places)
 }
 
-/// The UV layer a map uses, among those of the first mesh that has it.
-fn layer(scene: &Scene, map: &Map) -> usize {
-    let Some(name) = &map.uv else { return 0 };
-    scene.meshes.iter().find_map(|m| m.uvs.iter().position(|l| l.name == *name)).unwrap_or(0)
+/// The materials to write. Here one names a UV layer by its place in a mesh, so one is written
+/// again for a mesh that has the layer at another place.
+struct Looks {
+    /// Each one's material, with the place of the layer each of its maps uses.
+    list: Vec<(usize, Vec<usize>)>,
+    places: HashMap<(usize, Vec<usize>), usize>,
+}
+
+impl Looks {
+    /// Every material once, as the first object to show it needs it.
+    fn of(scene: &Scene) -> Self {
+        let mut first: Vec<Option<&Mesh>> = vec![None; scene.materials.len()];
+        for node in &scene.nodes {
+            for slot in node.slots.iter().flatten() {
+                if let Some(first) = first.get_mut(*slot) {
+                    *first = first.or_else(|| node.mesh.and_then(|m| scene.meshes.get(m)));
+                }
+            }
+        }
+        let mut out = Self { list: Vec::new(), places: HashMap::new() };
+        let none = Mesh::default();
+        for ((at, material), mesh) in scene.materials.iter().enumerate().zip(first) {
+            out.place(at, material, mesh.unwrap_or(&none));
+        }
+        out
+    }
+
+    /// The place of the material `at` for a mesh.
+    fn place(&mut self, at: usize, material: &Material, mesh: &Mesh) -> usize {
+        let layer = |map: &Map| map.uv.as_ref().and_then(|name| mesh.uvs.iter().position(|l| l.name == *name)).unwrap_or(0);
+        let key = (at, material.maps.values().map(layer).collect::<Vec<_>>());
+        let next = self.list.len();
+        *self.places.entry(key).or_insert_with_key(|key| {
+            self.list.push(key.clone());
+            next
+        })
+    }
 }
 
 fn write_mesh(mesh: &Mesh, slots: &[Option<usize>], split: Split<'_>, buffers: &mut Buffers) -> Value {
@@ -323,23 +381,18 @@ pub(crate) fn split_face(mesh: &Mesh, face: &std::ops::Range<usize>, split: Spli
     (2..count).map(|k| [0, k - 1, k]).collect()
 }
 
-fn write_material(
-    m: &Material,
-    textures: &[Option<usize>],
-    layer: impl Fn(&Map) -> usize,
-    used: &mut Vec<&'static str>,
-    notes: &mut Vec<String>,
-) -> Value {
+/// `layers` has the place of the UV layer each of the material's maps uses.
+fn write_material(m: &Material, layers: &[usize], textures: &[Option<usize>], used: &mut Vec<&'static str>, notes: &mut Vec<String>) -> Value {
+    let layers: BTreeMap<Channel, usize> = m.maps.keys().copied().zip(layers.iter().copied()).collect();
     let mut shown = |channel: Channel| -> Option<Value> {
         let map = m.maps.get(&channel)?;
         let index = textures.get(map.texture).copied().flatten()?;
-        let mut fields = json!({"index": index, "texCoord": layer(map)});
+        let mut fields = json!({"index": index, "texCoord": layers.get(&channel).copied().unwrap_or(0)});
         if !map.is_plain() {
-            // The same placement with V running down.
-            let (sin, cos) = map.turn.det_sin_cos();
-            let ([su, sv], [ou, ov]) = (map.scale, map.offset);
+            // V runs down here, and a turn is one from V up towards U.
+            let there = map.frame().flipped();
             fields["extensions"] = json!({"KHR_texture_transform": {
-                "offset": [ou - sin * sv, 1.0 - cos * sv - ov], "rotation": map.turn, "scale": [su, sv],
+                "offset": there.offset, "rotation": -there.turn, "scale": there.scale,
             }});
             used.push("KHR_texture_transform");
         }
@@ -407,7 +460,13 @@ fn write_material(
     if !extensions.is_empty() {
         out["extensions"] = json!(extensions);
     }
-    if m.opacity < 1.0 || m.maps.contains_key(&Channel::Opacity) {
+    // Its opacity is the alpha of its colour image.
+    let clear = m.maps.get(&Channel::Opacity);
+    let kept = clear.zip(m.maps.get(&Channel::Color)).is_some_and(|(a, color)| *a == Map { pick: Pick::Alpha, ..color.clone() });
+    if clear.is_some() && !kept {
+        notes.push(format!("the opacity image of \"{}\" is left out: glTF takes it from the alpha of the colour image", m.name));
+    }
+    if m.opacity < 1.0 || kept {
         out["alphaMode"] = json!("BLEND");
     }
     out
@@ -477,5 +536,57 @@ mod tests {
         let mut empty = sample();
         empty.nodes.iter_mut().for_each(|n| n.mesh = None);
         assert!(write(&empty, &|_| None, Up::Y).is_err());
+    }
+
+    /// A material whose image lies on a layer that two meshes have at different places.
+    #[test]
+    fn an_image_lies_on_the_layer_it_names_in_each_mesh() {
+        let mut scene = sample();
+        scene.materials[0].maps.get_mut(&Channel::Color).unwrap().uv = Some("Lightmap".into());
+        let mut other = scene.meshes[0].clone();
+        other.uvs.reverse();
+        scene.meshes.push(other);
+        scene.nodes.push(crate::Node { mesh: Some(2), slots: vec![Some(0), Some(1)], ..crate::Node::new("Other") });
+        let (bytes, notes) = write(&scene, &|_| None, Up::Y).unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        let doc = document(&bytes).0;
+        let layer = |mesh: usize| {
+            let material = doc["meshes"][mesh]["primitives"][0]["material"].as_u64().unwrap() as usize;
+            let material = &doc["materials"][material];
+            (material["name"].clone(), material["pbrMetallicRoughness"]["baseColorTexture"]["texCoord"].clone())
+        };
+        assert_eq!((layer(0), layer(2)), ((json!("Red"), json!(1)), (json!("Red"), json!(0))));
+        assert_eq!(doc["materials"].as_array().unwrap().len(), 4, "the others are written once");
+    }
+
+    #[test]
+    fn an_opacity_image_is_the_colour_images_alpha_or_said_to_be_lost() {
+        let mut scene = sample();
+        let alpha = Map { pick: Pick::Alpha, ..scene.materials[0].maps[&Channel::Color].clone() };
+        scene.materials[0].maps.insert(Channel::Opacity, alpha.clone());
+        scene.materials[1].maps.insert(Channel::Opacity, alpha);
+        let (bytes, notes) = write(&scene, &|_| None, Up::Y).unwrap();
+        assert!(notes.len() == 1 && notes[0].contains("the opacity image of \"Steel\" is left out"), "{notes:?}");
+        let doc = document(&bytes).0;
+        assert_eq!([0, 1].map(|m| doc["materials"][m]["alphaMode"].clone()), [json!("BLEND"), Value::Null]);
+    }
+
+    /// A hidden object hides what is below it here, so one that hides its own mesh only has the mesh
+    /// on an object of its own.
+    #[test]
+    fn hidden_objects_and_empty_meshes_are_written_as_the_format_has_them() {
+        let (mut scene, seen) = crate::tests::hiding();
+        scene.meshes.push(Mesh::default());
+        scene.nodes.push(crate::Node { mesh: Some(1), ..crate::Node::new("Empty") });
+        let doc = document(&write(&scene, &|_| None, Up::Y).unwrap().0).0;
+        assert_eq!(doc["meshes"].as_array().unwrap().len(), 1);
+        let nodes = doc["nodes"].as_array().unwrap();
+        let above = |at: usize| nodes.iter().position(|n| n["children"].as_array().is_some_and(|c| c.contains(&json!(at))));
+        let shown = |at: usize| std::iter::successors(Some(at), |at| above(*at)).all(|at| nodes[at]["extensions"].is_null());
+        for (name, seen) in seen {
+            let at = nodes.iter().position(|n| n["name"] == name && n["mesh"].is_u64()).unwrap();
+            assert_eq!(shown(at), seen, "{name}");
+        }
+        assert_eq!(nodes.len(), scene.nodes.len() + 2, "Undrawn and Filed have objects below them");
     }
 }

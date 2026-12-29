@@ -11,10 +11,13 @@ workspace = true
 [dependencies]
 # Placements in parts, maps between frames, polygon normals and det's transcendental functions.
 cad-geom = { workspace = true }
+# The points of its boxes.
+cad-values = { workspace = true }
 # Linear and sRGB colours.
 solidcraft-color = { workspace = true }
-# FBX arrays (zlib), Unity packages (gzip), Blender files (gzip, Zstandard).
-flate2 = { workspace = true }
+# FBX arrays (zlib), Unity packages (gzip), Blender files (gzip, Zstandard). With zlib-rs, as the app
+# has it by way of zip: Blender 4.5's FBX importer refuses some of what miniz_oxide writes.
+flate2 = { workspace = true, features = ["zlib-rs"] }
 ruzstd = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

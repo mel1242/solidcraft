@@ -1,9 +1,7 @@
 //! Unity's built-in meshes, which scenes name by a fixed id: made here to the sizes its manual
 //! gives (Primitive and placeholder objects), as polygons, in its frame.
 
-use std::f64::consts::{PI, TAU};
-
-use cad_geom::det::DetMath;
+use cad_geom::polygon_lathe::{half_circle, lathe};
 
 use crate::{Mesh, UvLayer};
 
@@ -17,8 +15,8 @@ pub(super) fn built_in(id: i64) -> Option<Mesh> {
     let mut mesh = match id {
         10202 => cube(),
         10206 => turned("Cylinder", &[(0.0, -1.0), (0.5, -1.0), (0.5, 1.0), (0.0, 1.0)], |i| i == 1),
-        10207 => turned("Sphere", &arc(-1.0, 1.0, 0.0, 0.0), |_| true),
-        10208 => turned("Capsule", &arc(-1.0, 1.0, -0.5, 0.5), |_| true),
+        10207 => turned("Sphere", &half_circle(0.5, RINGS, 0.0, 0.0), |_| true),
+        10208 => turned("Capsule", &half_circle(0.5, RINGS, -0.5, 0.5), |_| true),
         10209 => sheet("Plane", [[-5.0, 0.0, -5.0], [-5.0, 0.0, 5.0], [5.0, 0.0, 5.0], [5.0, 0.0, -5.0]]),
         10210 => sheet("Quad", [[-0.5, -0.5, 0.0], [-0.5, 0.5, 0.0], [0.5, 0.5, 0.0], [0.5, -0.5, 0.0]]),
         _ => return None,
@@ -29,48 +27,15 @@ pub(super) fn built_in(id: i64) -> Option<Mesh> {
     Some(mesh)
 }
 
-/// A half circle of radius 0.5 from the bottom to the top, its lower and upper quarters about
-/// these heights: (radius, height).
-fn arc(from: f64, to: f64, low: f64, high: f64) -> Vec<(f64, f64)> {
-    let mut out = Vec::new();
-    for ring in 0..=RINGS {
-        let t = f64::from(ring) / f64::from(RINGS);
-        let (sin, cos) = ((from + (to - from) * t) * PI / 2.0).det_sin_cos();
-        let radius = if ring == 0 || ring == RINGS { 0.0 } else { 0.5 * cos };
-        if ring == RINGS / 2 && low != high {
-            out.push((0.5, low));
-        }
-        out.push((radius, 0.5 * sin + if ring < RINGS / 2 { low } else { high }));
-    }
-    out
-}
-
-/// The profile (radius, height), from the bottom up, turned about Y.
+/// The profile (radius, height), from the bottom up, turned about Y; `smooth` says which of its
+/// steps are shaded smoothly.
 fn turned(name: &str, profile: &[(f64, f64)], smooth: impl Fn(usize) -> bool) -> Mesh {
-    let mut mesh = Mesh { name: name.into(), starts: vec![0], ..Default::default() };
-    // Each ring's first point, and whether it is a single one on the axis.
-    let mut rings = Vec::new();
-    for &(radius, height) in profile {
-        rings.push((mesh.points.len() as u32, radius == 0.0));
-        let count = if radius == 0.0 { 1 } else { SIDES };
-        for side in 0..count {
-            let (sin, cos) = (f64::from(side) / f64::from(SIDES) * TAU).det_sin_cos();
-            mesh.points.push([radius * cos, height, radius * sin]);
-        }
-    }
-    let at = |(first, single): (u32, bool), side: u32| if single { first } else { first + side % SIDES };
-    for (i, pair) in rings.windows(2).enumerate() {
-        let [low, high] = [pair[0], pair[1]];
-        for side in 0..SIDES {
-            let mut corners = vec![at(low, side), at(high, side), at(high, side + 1), at(low, side + 1)];
-            corners.dedup();
-            if corners.first() == corners.last() {
-                corners.pop();
-            }
-            mesh.corners.extend(corners);
-            mesh.starts.push(mesh.corners.len() as u32);
-            mesh.smooth.push(smooth(i));
-        }
+    let (points, faces) = lathe(profile, SIDES);
+    let mut mesh = Mesh { name: name.into(), points, starts: vec![0], ..Default::default() };
+    for (step, corners) in faces {
+        mesh.corners.extend(corners);
+        mesh.starts.push(mesh.corners.len() as u32);
+        mesh.smooth.push(smooth(step));
     }
     mesh
 }

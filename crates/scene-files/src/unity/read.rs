@@ -11,7 +11,7 @@ use super::hash::file_id;
 use super::yaml::{self, Object, Yaml};
 use super::{mesh, package, shapes};
 use crate::frame::Frame;
-use crate::scene::{file_name, last_part};
+use crate::scene::{Room, Weighed, file_name, inside, last_part};
 use crate::{Channel, Error, Layer, Loader, Map, Material, Mesh, Node, Pick, Result, Scene, Texture, blend, fbx, limits};
 
 /// Deepest nesting of prefabs in prefabs.
@@ -328,13 +328,14 @@ impl<'a> Project<'a> {
         // What older versions called the root and its placement.
         out.ids.insert(100_000, 0);
         out.ids.insert(400_000, 0);
-        for node in &scene.nodes {
+        // What the file hides Unity keeps, with its renderer switched off.
+        for (node, drawn) in scene.nodes.iter().zip(scene.shown()) {
             let mesh = node.mesh.map(|m| Ref { guid: guid.into(), id: -(m as i64) - 1 });
             let materials = node.slots.iter().map(|s| s.map(|m| Ref { guid: guid.into(), id: -(m as i64) - 1 })).collect();
             let parts = Trs::of(&node.local, 1.0).unwrap_or(Trs::IDENTITY);
             if single && node.parent.is_none() {
                 if let Some(root) = out.things.first_mut() {
-                    (root.place, root.mesh, root.materials, root.active) = (parts, mesh, materials, node.visible);
+                    (root.place, root.mesh, root.materials, root.drawn) = (parts, mesh, materials, drawn);
                 }
                 place.push(0);
                 names.push(String::new());
@@ -347,7 +348,7 @@ impl<'a> Project<'a> {
                 register(&mut out.ids, &format!("{root}{name}"), at);
             }
             register(&mut out.ids, &node.name, at);
-            out.things.push(Thing { parent: Some(above), place: parts, mesh, materials, active: node.visible, ..Thing::new(&node.name) });
+            out.things.push(Thing { parent: Some(above), place: parts, mesh, materials, drawn, ..Thing::new(&node.name) });
             place.push(at);
             names.push(name);
         }
@@ -379,7 +380,7 @@ impl<'a> Project<'a> {
         let settings = meta.get("ModelImporter").clone();
         let folder = path.rsplit_once('/').map_or("", |(f, _)| f).to_string();
         let load = &mut self.load;
-        let mut beside = |name: &str| load(&format!("{folder}/{name}"));
+        let mut beside = |name: &str| load(&inside(&folder, name).ok_or("it is not in the project")?);
         let scene = if extension(path) == "blend" {
             blend::read(&bytes, &mut beside)?
         } else {
@@ -391,7 +392,7 @@ impl<'a> Project<'a> {
         if size > 0.0 && size != 1.0 {
             change = affine::concat(&change, &trs::scale_matrix([size; 3]));
         }
-        let mut scene = scene.in_frame(&change)?.without_shear("Unity").0;
+        let mut scene = scene.in_frame(&change)?.without_shear("Unity")?.0;
         for note in std::mem::take(&mut scene.notes) {
             self.note(format!("{}: {note}", last_part(path)));
         }
@@ -653,19 +654,21 @@ impl<'a> Project<'a> {
     pub(super) fn scene(&mut self, all: Parts, name: String) -> Result<Scene> {
         let mut scene = Scene { name, ..Default::default() };
         let mut meshes: HashMap<Ref, Option<usize>> = HashMap::new();
-        let mut weighed: HashMap<(usize, Vec<u64>), usize> = HashMap::new();
+        let (mut room, mut weighed) = (Room::default(), Weighed::default());
         let mut materials: HashMap<Ref, Option<usize>> = HashMap::new();
         let mut layers: BTreeMap<usize, usize> = BTreeMap::new();
         let grouped = all.things.iter().any(|t| t.layer != 0);
         for thing in all.things {
             let mut node = Node { parent: thing.parent, ..Node::new(thing.name.clone()) };
             node.local = thing.place.matrix().unwrap_or(affine::IDENTITY);
-            node.visible = thing.active;
+            // A renderer that is off hides its own shape only.
+            (node.visible, node.drawn) = (thing.active, thing.drawn);
             if let Some(to) = &thing.mesh {
                 let at = match meshes.get(to) {
                     Some(done) => *done,
                     None => {
                         let found = self.mesh(to, &thing.name)?;
+                        found.iter().try_for_each(|mesh| room.take(mesh))?;
                         let at = found.map(|mesh| {
                             scene.meshes.push(mesh);
                             scene.meshes.len() - 1
@@ -674,9 +677,8 @@ impl<'a> Project<'a> {
                         at
                     }
                 };
-                node.mesh = at.map(|at| shaped(&mut scene, &mut weighed, at, &thing.weights));
-                // A renderer that is off hides its own shape only.
-                node.visible &= thing.drawn;
+                let weights: Vec<f64> = thing.weights.iter().map(|w| w / 100.0).collect();
+                node.mesh = at.map(|at| weighed.place(&mut scene.meshes, &mut room, at, &weights)).transpose()?;
                 for slot in &thing.materials {
                     let at = match slot {
                         None => None,
@@ -793,36 +795,6 @@ impl<'a> Project<'a> {
         scene.materials.push(m);
         Some(scene.materials.len() - 1)
     }
-}
-
-/// The mesh with these blend shape weights: itself when they are its own, else a copy.
-fn shaped(scene: &mut Scene, weighed: &mut HashMap<(usize, Vec<u64>), usize>, at: usize, weights: &[f64]) -> usize {
-    let Some(mesh) = scene.meshes.get(at) else { return at };
-    let wanted: Vec<f64> = mesh.keys.iter().enumerate().map(|(i, k)| weights.get(i).map_or(k.weight, |w| w / 100.0)).collect();
-    if mesh.keys.iter().zip(&wanted).all(|(k, w)| k.weight == *w) {
-        return at;
-    }
-    let key = (at, wanted.iter().map(|w| w.to_bits()).collect());
-    if let Some(done) = weighed.get(&key) {
-        return *done;
-    }
-    let mut copy = mesh.clone();
-    for (key, weight) in copy.keys.iter_mut().zip(&wanted) {
-        key.weight = *weight;
-    }
-    // The first object to show the mesh sets it; one with other weights gets a copy.
-    let first = !weighed.keys().any(|(m, _)| *m == at) && !scene.nodes.iter().any(|n| n.mesh == Some(at));
-    let place = if first {
-        if let Some(slot) = scene.meshes.get_mut(at) {
-            *slot = copy;
-        }
-        at
-    } else {
-        scene.meshes.push(copy);
-        scene.meshes.len() - 1
-    };
-    weighed.insert(key, place);
-    place
 }
 
 /// One change of a prefab's object where it is placed.

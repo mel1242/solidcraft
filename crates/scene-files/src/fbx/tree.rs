@@ -149,10 +149,12 @@ impl Element {
 struct Reader<'a> {
     bytes: &'a [u8],
     at: usize,
+    /// Where the element that is read ends: nothing in it goes past that.
+    end: usize,
     /// Element headers are 64-bit ([`WIDE`]).
     wide: bool,
     elements: usize,
-    /// Bytes arrays may still expand to.
+    /// Bytes values may still expand to.
     budget: usize,
 }
 
@@ -162,7 +164,7 @@ fn cut() -> Error {
 
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        let end = self.at.checked_add(n).ok_or_else(cut)?;
+        let end = self.at.checked_add(n).filter(|end| *end <= self.end).ok_or_else(cut)?;
         let out = self.bytes.get(self.at..end).ok_or_else(cut)?;
         self.at = end;
         Ok(out)
@@ -183,11 +185,16 @@ impl<'a> Reader<'a> {
         usize::try_from(u64::from_le_bytes(self.array()?)).map_err(|_| cut())
     }
 
+    fn spend(&mut self, bytes: usize) -> Result<()> {
+        self.budget = self.budget.checked_sub(bytes).ok_or_else(|| Error::Limit("the FBX file's arrays are too large".into()))?;
+        Ok(())
+    }
+
     /// An array of `width`-byte numbers, expanded when it is compressed.
     fn numbers(&mut self, width: usize) -> Result<Vec<u8>> {
         let (count, encoding, stored) = (self.u32()?, self.u32()?, self.u32()?);
         let size = count.checked_mul(width).ok_or_else(cut)?;
-        self.budget = self.budget.checked_sub(size).ok_or_else(|| Error::Limit("the FBX file's arrays are too large".into()))?;
+        self.spend(size)?;
         match encoding {
             0 => Ok(self.take(size)?.to_vec()),
             1 => {
@@ -246,17 +253,16 @@ impl<'a> Reader<'a> {
                 return Err(cut());
             }
             let mut element = Element { name, ..Default::default() };
+            let outside = std::mem::replace(&mut self.end, stop);
             for _ in 0..count {
-                if self.at >= stop {
-                    return Err(cut());
-                }
+                self.spend(size_of::<Value>())?;
                 element.values.push(self.value()?);
             }
             if self.at < stop {
                 element.children = self.list(stop, level + 1)?;
             }
             // Whatever is left of it is not known.
-            self.at = stop;
+            (self.at, self.end) = (stop, outside);
             out.push(element);
         }
         Ok(out)
@@ -268,7 +274,7 @@ pub(super) fn read(bytes: &[u8]) -> Result<(u32, Element)> {
     if !bytes.starts_with(MAGIC) {
         return super::ascii::read(bytes);
     }
-    let mut r = Reader { bytes, at: MAGIC.len() + 2, wide: false, elements: 0, budget: limits::MAX_BYTES };
+    let mut r = Reader { bytes, at: MAGIC.len() + 2, end: bytes.len(), wide: false, elements: 0, budget: limits::MAX_BYTES };
     let version = u32::from_le_bytes(r.array()?);
     if version < 7000 {
         return Err(old(version));

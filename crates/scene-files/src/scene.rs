@@ -1,10 +1,11 @@
 //! The scene every format is read into and written from: plain data, in millimetres with Z up,
 //! X to the right and Y away from the viewer (right-handed).
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use cad_geom::affine::{self, IDENTITY, Matrix};
+use cad_geom::uv_frame::UvFrame;
 use cad_geom::{polygon_normals, trs};
 
 use crate::{Error, Result, limits};
@@ -39,12 +40,15 @@ pub struct Node {
     pub slots: Vec<Option<usize>>,
     /// The layers it is in.
     pub layers: Vec<usize>,
+    /// Whether it and the objects below it are shown.
     pub visible: bool,
+    /// Whether its own mesh is; the objects below it are shown all the same.
+    pub drawn: bool,
 }
 
 impl Node {
     pub fn new(name: impl Into<String>) -> Self {
-        Self { name: name.into(), parent: None, local: IDENTITY, mesh: None, slots: Vec::new(), layers: Vec::new(), visible: true }
+        Self { name: name.into(), parent: None, local: IDENTITY, mesh: None, slots: Vec::new(), layers: Vec::new(), visible: true, drawn: true }
     }
 }
 
@@ -136,6 +140,16 @@ pub struct Map {
 impl Map {
     pub fn new(texture: usize) -> Self {
         Self { texture, pick: Pick::Color, invert: false, uv: None, offset: [0.0; 2], scale: [1.0; 2], turn: 0.0, strength: 1.0 }
+    }
+
+    /// Where it puts the texture coordinates.
+    pub fn frame(&self) -> UvFrame {
+        UvFrame { scale: self.scale, turn: self.turn, offset: self.offset }
+    }
+
+    /// Puts the texture coordinates where `frame` says.
+    pub fn place(&mut self, frame: UvFrame) {
+        (self.scale, self.turn, self.offset) = (frame.scale, frame.turn, frame.offset);
     }
 
     /// Whether the texture coordinates are used as they are.
@@ -244,6 +258,47 @@ impl Mesh {
         points
     }
 
+    /// The mesh of a format that gives each corner with its own normal or texture coordinate its own
+    /// vertex: those at one place that move together are one point again, so the surface is closed.
+    pub fn welded(mut self) -> Self {
+        let bits = |p: [f64; 3]| p.map(|v| (v + 0.0).to_bits());
+        let mut moves: Vec<Vec<(usize, [u64; 3])>> = vec![Vec::new(); self.points.len()];
+        for (k, key) in self.keys.iter().enumerate() {
+            for (at, offset) in &key.offsets {
+                if let Some(list) = moves.get_mut(*at as usize) {
+                    list.push((k, bits(*offset)));
+                }
+            }
+        }
+        let mut places: HashMap<([u64; 3], Vec<(usize, [u64; 3])>), u32> = HashMap::new();
+        let mut points = Vec::new();
+        let to: Vec<u32> = self
+            .points
+            .iter()
+            .zip(moves)
+            .map(|(p, moves)| {
+                let next = points.len() as u32;
+                *places.entry((bits(*p), moves)).or_insert_with(|| {
+                    points.push(*p);
+                    next
+                })
+            })
+            .collect();
+        let place = |at: u32| to.get(at as usize).copied().unwrap_or(0);
+        for corner in &mut self.corners {
+            *corner = place(*corner);
+        }
+        for key in &mut self.keys {
+            for (at, _) in &mut key.offsets {
+                *at = place(*at);
+            }
+            key.offsets.sort_by_key(|(at, _)| *at);
+            key.offsets.dedup_by_key(|(at, _)| *at);
+        }
+        self.points = points;
+        self
+    }
+
     /// Whether every index and count fits, so a writer may rely on them.
     fn check(&self) -> std::result::Result<(), &'static str> {
         let corners = self.corners.len();
@@ -313,7 +368,7 @@ impl Mesh {
     }
 
     /// The mesh moved by `m`: its points, shape keys and normals, turned over when `m` mirrors.
-    fn moved(&mut self, m: &Matrix) {
+    pub(crate) fn moved(&mut self, m: &Matrix) {
         let mut turn = *m;
         turn[3] = [0.0, 0.0, 0.0, 1.0];
         for p in &mut self.points {
@@ -344,26 +399,45 @@ impl Scene {
         out
     }
 
-    /// Whether each node is shown: it and every node above it, and one of its layers if it has any.
-    pub fn shown(&self) -> Vec<bool> {
+    /// Whether each node is visible: it and every node above it.
+    pub(crate) fn reached(&self) -> Vec<bool> {
+        let mut out: Vec<bool> = Vec::with_capacity(self.nodes.len());
+        for node in &self.nodes {
+            out.push(node.visible && node.parent.and_then(|p| out.get(p)).copied().unwrap_or(true));
+        }
+        out
+    }
+
+    /// Whether each node is in a shown layer, or in none.
+    pub(crate) fn in_shown_layers(&self) -> Vec<bool> {
         let mut layers = Vec::with_capacity(self.layers.len());
         for layer in &self.layers {
             layers.push(layer.visible && layer.parent.and_then(|p| layers.get(p)).copied().unwrap_or(true));
         }
-        let mut out: Vec<bool> = Vec::with_capacity(self.nodes.len());
-        for node in &self.nodes {
-            let above = node.parent.and_then(|p| out.get(p)).copied().unwrap_or(true);
-            let layer = node.layers.is_empty() || node.layers.iter().any(|&l| layers.get(l).copied().unwrap_or(true));
-            out.push(node.visible && above && layer);
+        let shown = |n: &Node| n.layers.is_empty() || n.layers.iter().any(|&l| layers.get(l).copied().unwrap_or(true));
+        self.nodes.iter().map(shown).collect()
+    }
+
+    /// Whether each node's own mesh is seen: it is drawn, no node above it is hidden, and one of its
+    /// layers is shown if it has any.
+    pub fn shown(&self) -> Vec<bool> {
+        self.nodes.iter().zip(self.reached()).zip(self.in_shown_layers()).map(|((n, reached), layer)| n.drawn && reached && layer).collect()
+    }
+
+    /// The scene for a program whose layers hide nothing: what a layer hides here is not drawn.
+    pub(crate) fn hidden_without_layers(mut self) -> Self {
+        let layers = self.in_shown_layers();
+        for (node, layer) in self.nodes.iter_mut().zip(layers) {
+            node.drawn &= layer;
         }
-        out
+        self
     }
 
     /// The scene in another frame: `change` takes a point of this one to the other.
     ///
     /// # Errors
     /// `change` flattens space, or a placement is too large to hold.
-    pub(crate) fn in_frame(mut self, change: &Matrix) -> Result<Self> {
+    pub fn in_frame(mut self, change: &Matrix) -> Result<Self> {
         for node in &mut self.nodes {
             node.local = trs::in_frame(&node.local, change)
                 .filter(|m| m.as_flattened().iter().all(|v| v.is_finite()))
@@ -378,7 +452,11 @@ impl Scene {
     /// The scene with each top object that is only enlarged or reduced for its file's unit (100 or
     /// 1/100 along every axis) at its true size instead: its meshes and the objects below it are
     /// that much larger, and nothing moves.
-    pub(crate) fn without_unit_scale(mut self) -> Self {
+    ///
+    /// # Errors
+    /// Its meshes would be over the size limits.
+    pub(crate) fn without_unit_scale(mut self) -> Result<Self> {
+        let mut room = Room::beside(&self.meshes)?;
         let mut factors: Vec<f64> = Vec::with_capacity(self.nodes.len());
         let mut sized: BTreeMap<(usize, u64), usize> = BTreeMap::new();
         for node in &mut self.nodes {
@@ -400,15 +478,15 @@ impl Scene {
                 node.local = affine::concat(&node.local, &grow);
             }
             if let Some(at) = node.mesh {
-                let next = self.meshes.len();
-                let place = *sized.entry((at, factor.to_bits())).or_insert(next);
-                if place == next {
-                    self.meshes.extend(self.meshes.get(at).cloned().map(|mesh| mesh.placed(&grow)));
-                }
+                let place = match sized.get(&(at, factor.to_bits())) {
+                    Some(done) => *done,
+                    None => room.copy(&mut self.meshes, at, |mesh| mesh.moved(&grow))?,
+                };
+                sized.insert((at, factor.to_bits()), place);
                 node.mesh = Some(place);
             }
         }
-        self.without_unused_meshes()
+        Ok(self.without_unused_meshes())
     }
 
     /// The scene with only the meshes its nodes show.
@@ -429,8 +507,12 @@ impl Scene {
     /// The scene with no sheared node, for a `program` that keeps a position, a rotation and a
     /// scale: such a node goes to the top with its shape as it is seen. Returns what it says of
     /// each.
-    pub(crate) fn without_shear(mut self, program: &str) -> (Self, Vec<String>) {
-        let worlds = self.worlds();
+    ///
+    /// # Errors
+    /// Its meshes would be over the size limits.
+    pub(crate) fn without_shear(mut self, program: &str) -> Result<(Self, Vec<String>)> {
+        let mut room = Room::beside(&self.meshes)?;
+        let (worlds, reached) = (self.worlds(), self.reached());
         let mut notes = Vec::new();
         let mut flat = BTreeSet::new();
         for i in 0..self.nodes.len() {
@@ -447,13 +529,13 @@ impl Scene {
             notes.push(format!("\"{}\" is skewed, which {program} can't place: it is written at the top with its shape as seen", node.name));
             node.parent = None;
             node.local = IDENTITY;
-            if let Some(mut mesh) = node.mesh.and_then(|m| self.meshes.get(m)).cloned() {
-                mesh.moved(&world);
-                node.mesh = Some(self.meshes.len());
-                self.meshes.push(mesh);
+            // Nothing above it hides it any more.
+            node.visible = reached.get(i).copied().unwrap_or(true);
+            if let Some(at) = node.mesh {
+                node.mesh = Some(room.copy(&mut self.meshes, at, |mesh| mesh.moved(&world))?);
             }
         }
-        (self, notes)
+        Ok((self, notes))
     }
 
     /// The parts of a node's placement; [`Scene::without_shear`] makes sure there are some.
@@ -470,15 +552,10 @@ impl Scene {
         if self.nodes.len() > limits::MAX_NODES || self.materials.len() > limits::MAX_NODES || self.layers.len() > limits::MAX_NODES {
             return Err(Error::Limit(format!("more than {} objects", limits::MAX_NODES)));
         }
-        let (mut points, mut corners) = (0usize, 0usize);
         for mesh in &self.meshes {
             mesh.check().map_err(|why| bad(&mesh.name, why))?;
-            points = points.saturating_add(mesh.points.len());
-            corners = corners.saturating_add(mesh.corners.len());
         }
-        if points > limits::MAX_POINTS || corners > limits::MAX_CORNERS {
-            return Err(Error::Limit("its meshes together are too large".into()));
-        }
+        Room::beside(&self.meshes)?;
         let mut depth: Vec<usize> = Vec::with_capacity(self.nodes.len());
         for (i, node) in self.nodes.iter().enumerate() {
             if node.parent.is_some_and(|p| p >= i) {
@@ -542,10 +619,154 @@ impl Scene {
     }
 }
 
+/// The meshes of a scene with the weights its objects give their shape keys, for a format whose
+/// objects have weights of their own.
+#[derive(Default)]
+pub struct Weighed {
+    /// The weights each mesh was read with.
+    own: HashMap<usize, Vec<f64>>,
+    /// By the mesh and its weights.
+    places: HashMap<(usize, Vec<u64>), usize>,
+}
+
+impl Weighed {
+    /// The place of the mesh `at` with these weights; one that is not given is the mesh's own.
+    ///
+    /// # Errors
+    /// The mesh is not there, or a copy of it would be over the size limits.
+    pub fn place(&mut self, meshes: &mut Vec<Mesh>, room: &mut Room, at: usize, weights: &[f64]) -> Result<usize> {
+        let first = !self.own.contains_key(&at);
+        let read = || meshes.get(at).into_iter().flat_map(|m| &m.keys).map(|k| k.weight).collect();
+        let own = self.own.entry(at).or_insert_with(read);
+        let wanted: Vec<f64> = own.iter().enumerate().map(|(i, own)| weights.get(i).copied().unwrap_or(*own)).collect();
+        let key = (at, wanted.iter().map(|w| w.to_bits()).collect());
+        if let Some(done) = self.places.get(&key) {
+            return Ok(*done);
+        }
+        let set = |mesh: &mut Mesh| mesh.keys.iter_mut().zip(&wanted).for_each(|(key, weight)| key.weight = *weight);
+        // The first object to show the mesh has the one that was read, one with other weights a copy.
+        let place = if first {
+            meshes.get_mut(at).into_iter().for_each(set);
+            at
+        } else {
+            room.copy(meshes, at, set)?
+        };
+        self.places.insert(key, place);
+        Ok(place)
+    }
+}
+
+/// What a scene's meshes may still hold. A file can show one mesh many times in ways that each need
+/// a copy, so room is taken before a copy is made.
+#[derive(Debug, PartialEq)]
+pub struct Room {
+    pub points: usize,
+    pub corners: usize,
+    pub layer_corners: usize,
+    pub key_points: usize,
+}
+
+impl Default for Room {
+    fn default() -> Self {
+        Self {
+            points: limits::MAX_POINTS,
+            corners: limits::MAX_CORNERS,
+            layer_corners: limits::MAX_LAYER_CORNERS,
+            key_points: limits::MAX_KEY_POINTS,
+        }
+    }
+}
+
+impl Room {
+    /// What is left beside `meshes`.
+    ///
+    /// # Errors
+    /// They are over the size limits.
+    pub fn beside(meshes: &[Mesh]) -> Result<Self> {
+        let mut room = Self::default();
+        meshes.iter().try_for_each(|mesh| room.take(mesh))?;
+        Ok(room)
+    }
+
+    /// Takes room for all a mesh holds.
+    ///
+    /// # Errors
+    /// There is not as much.
+    pub fn take(&mut self, mesh: &Mesh) -> Result<()> {
+        self.take_shape(mesh.points.len(), mesh.corners.len())?;
+        self.take_layer(mesh.corners.len().saturating_mul(mesh.uvs.len() + mesh.colors.len()))?;
+        mesh.keys.iter().try_for_each(|key| self.take_key(key.offsets.len()))
+    }
+
+    /// Takes room for a mesh with this many points and face corners.
+    ///
+    /// # Errors
+    /// There is not as much.
+    pub fn take_shape(&mut self, points: usize, corners: usize) -> Result<()> {
+        let left = self.points.checked_sub(points).zip(self.corners.checked_sub(corners));
+        (self.points, self.corners) = left.ok_or_else(|| Error::Limit("its meshes together are too large".into()))?;
+        Ok(())
+    }
+
+    /// Takes room for texture coordinates or colours at this many corners.
+    ///
+    /// # Errors
+    /// There is not as much.
+    pub fn take_layer(&mut self, corners: usize) -> Result<()> {
+        let left = self.layer_corners.checked_sub(corners);
+        self.layer_corners = left.ok_or_else(|| Error::Limit("its texture coordinates and colours together are too large".into()))?;
+        Ok(())
+    }
+
+    /// Takes room for a shape key that says where this many points go.
+    ///
+    /// # Errors
+    /// There is not as much.
+    pub fn take_key(&mut self, points: usize) -> Result<()> {
+        let left = self.key_points.checked_sub(points);
+        self.key_points = left.ok_or_else(|| Error::Limit("its shape keys together are too large".into()))?;
+        Ok(())
+    }
+
+    /// Adds a copy of the mesh at `at`, changed by `change`; gives its place.
+    ///
+    /// # Errors
+    /// It is not there, or there is no room for another.
+    pub fn copy(&mut self, meshes: &mut Vec<Mesh>, at: usize, change: impl FnOnce(&mut Mesh)) -> Result<usize> {
+        let mesh = meshes.get(at).ok_or_else(|| Error::Invalid("an object shows a mesh that is not there".into()))?;
+        self.take(mesh)?;
+        let mut mesh = mesh.clone();
+        change(&mut mesh);
+        meshes.push(mesh);
+        Ok(meshes.len() - 1)
+    }
+}
+
+/// `name`, as a file in `folder` writes it, as a path from the top folder; `None` when it leads out
+/// of that folder.
+pub fn inside(folder: &str, name: &str) -> Option<String> {
+    if name.starts_with(['/', '\\']) || name.contains([':', '\0']) {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for part in folder.split('/').chain(name.split(['/', '\\'])) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            _ => parts.push(part),
+        }
+    }
+    Some(parts.join("/")).filter(|path| !path.is_empty())
+}
+
 /// Names that differ from each other: the first of a name keeps it, later ones get a number
 /// (`Bolt.001`).
 pub(crate) struct Names {
     taken: HashSet<String>,
+    /// The last number each name was given.
+    numbers: HashMap<String, u32>,
     /// The longest name, in bytes.
     longest: usize,
     /// Whether capitals make a name another.
@@ -555,25 +776,41 @@ pub(crate) struct Names {
 impl Default for Names {
     /// Names that can be files' too: of any length, and no two alike but for capitals.
     fn default() -> Self {
-        Self { taken: HashSet::new(), longest: usize::MAX, cased: false }
+        Self { taken: HashSet::new(), numbers: HashMap::new(), longest: usize::MAX, cased: false }
     }
 }
 
 impl Names {
     /// Names of at most `longest` bytes, which capitals make differ.
     pub fn up_to(longest: usize) -> Self {
-        Self { taken: HashSet::new(), longest, cased: true }
+        Self { longest, cased: true, ..Self::default() }
     }
 
     /// `name` (or `fallback` when it is blank), shortened to fit and numbered when it is taken.
     pub fn unique(&mut self, name: &str, fallback: &str) -> String {
-        let name = if name.trim().is_empty() { fallback } else { name };
-        let mut out = cut(name, self.longest).to_string();
-        let mut n = 0u32;
-        while !self.taken.insert(if self.cased { out.clone() } else { out.to_lowercase() }) {
-            n += 1;
-            let end = format!(".{n:03}");
-            out = format!("{}{end}", cut(name, self.longest.saturating_sub(end.len())));
+        self.with_end(if name.trim().is_empty() { fallback } else { name }, "")
+    }
+
+    /// The name of the image file `file` beside others.
+    pub fn image(&mut self, file: &str) -> String {
+        let (stem, extension) = file.rsplit_once('.').unwrap_or((file, "png"));
+        self.with_end(&file_name(stem, "Texture"), &format!(".{}", file_name(cut(extension, 16), "png")))
+    }
+
+    /// `name` before `end`, with a number between them when that is taken.
+    pub fn with_end(&mut self, name: &str, end: &str) -> String {
+        let cased = self.cased;
+        let told = |name: &str| if cased { name.to_string() } else { name.to_lowercase() };
+        let fitted = |end: &str| format!("{}{end}", cut(name, self.longest.saturating_sub(end.len())));
+        let mut out = fitted(end);
+        if self.taken.insert(told(&out)) {
+            return out;
+        }
+        // On from the last number, so that many of one name are not all tried again.
+        let number = self.numbers.entry(told(&fitted(&format!(".000{end}")))).or_default();
+        while !self.taken.insert(told(&out)) {
+            *number += 1;
+            out = fitted(&format!(".{number:03}{end}"));
         }
         out
     }
@@ -588,11 +825,14 @@ pub(crate) fn cut(text: &str, bytes: usize) -> &str {
     text.get(..end).unwrap_or(text)
 }
 
+/// The longest name a file gets, in bytes, which leaves room for a number and an extension: file
+/// systems take 255 in all.
+const LONGEST_FILE_NAME: usize = 200;
+
 /// `name` as a file's: without what file systems refuse, never blank or a device's name.
 pub(crate) fn file_name(name: &str, fallback: &str) -> String {
-    let clean: String = name
+    let clean: String = cut(name, LONGEST_FILE_NAME)
         .chars()
-        .take(120)
         .map(|c| if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c })
         .collect();
     let clean = clean.trim().trim_matches('.').trim();
@@ -600,6 +840,21 @@ pub(crate) fn file_name(name: &str, fallback: &str) -> String {
     let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.ends_with(|c: char| c.is_ascii_digit()));
     if clean.is_empty() || device { fallback.to_string() } else { clean.to_string() }
+}
+
+/// The file name extension of an image's bytes.
+pub fn image_extension(bytes: &[u8]) -> &'static str {
+    match bytes {
+        [0x89, b'P', b'N', b'G', ..] => ".png",
+        [0xff, 0xd8, ..] => ".jpg",
+        [b'8', b'B', b'P', b'S', ..] => ".psd",
+        [b'#', b'?', ..] => ".hdr",
+        [0x76, 0x2f, 0x31, 0x01, ..] => ".exr",
+        [b'D', b'D', b'S', ..] => ".dds",
+        [b'I', b'I', 42, 0, ..] | [b'M', b'M', 0, 42, ..] => ".tif",
+        [b'B', b'M', ..] => ".bmp",
+        _ => ".png",
+    }
 }
 
 /// The last part of a path written on any system.

@@ -236,20 +236,21 @@ impl<'a> Lines<'a> {
         }
         let open = first.starts_with(['{', '[']);
         let quote = first.chars().next().filter(|c| matches!(c, '"' | '\''));
-        let whole = |t: &str| match quote {
-            Some(q) => closed(t, q),
-            None => !open || balanced(t),
-        };
+        // Each line is looked through once, as a value may go on over very many.
+        let mut depth = brackets(first);
+        let mut ended = quote.map_or(depth <= 0, |q| closed(first.get(1..).unwrap_or_default(), q));
         let mut text = std::borrow::Cow::Borrowed(first);
         while let Some((at, line)) = self.peek() {
             // A plain scalar goes on over lines indented more than its key.
-            let more = if open || quote.is_some() { !whole(&text) } else { at > indent };
+            let more = if open || quote.is_some() { !ended } else { at > indent };
             if !more {
                 break;
             }
             let text = text.to_mut();
             text.push(' ');
             text.push_str(line);
+            depth += brackets(line);
+            ended = quote.map_or(depth <= 0, |q| closed(line, q));
             self.at += 1;
         }
         if open {
@@ -260,9 +261,9 @@ impl<'a> Lines<'a> {
     }
 }
 
-/// Whether a quoted scalar has its closing quote.
-fn closed(text: &str, quote: char) -> bool {
-    let mut chars = text.chars().skip(1).peekable();
+/// Whether a line of a quoted scalar, after the quote that opens it, has the one that closes it.
+fn closed(line: &str, quote: char) -> bool {
+    let mut chars = line.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\\' && quote == '"' {
             chars.next();
@@ -277,9 +278,9 @@ fn closed(text: &str, quote: char) -> bool {
     false
 }
 
-fn balanced(text: &str) -> bool {
-    let depth = text.bytes().fold(0i64, |d, b| d + i64::from(matches!(b, b'{' | b'[')) - i64::from(matches!(b, b'}' | b']')));
-    depth <= 0
+/// How many more brackets a line opens than it closes.
+fn brackets(line: &str) -> i64 {
+    line.bytes().fold(0, |d, b| d + i64::from(matches!(b, b'{' | b'[')) - i64::from(matches!(b, b'}' | b']')))
 }
 
 /// A scalar without its quotes.

@@ -114,7 +114,8 @@ fn entry(out: &mut Vec<u8>, name: &str, folder: bool, body: &[u8]) -> Result<()>
             field.copy_from_slice(value);
         }
     };
-    if name.len() > 100 || body.len() >= 1 << 33 {
+    // The size has eleven octal digits.
+    if name.len() > 100 || body.len() as u64 >= 1 << 33 {
         return Err(Error::Limit("an asset is too large for a Unity package".into()));
     }
     put(0, name.as_bytes());

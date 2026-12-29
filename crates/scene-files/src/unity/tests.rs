@@ -228,6 +228,109 @@ fn a_placed_prefab_has_its_changes_and_what_hangs_from_it() {
     assert!(project(&assets, Some("Missing.prefab")).unwrap_err().to_string().contains("Missing.prefab"));
 }
 
+/// A crate whose renderer is off, and whose lid is seen all the same.
+#[test]
+fn a_renderer_that_is_off_hides_its_own_shape_only() {
+    let lid = PREFAB
+        .split_once("--- !u!1 &100")
+        .map(|(_, rest)| format!("--- !u!1 &100{rest}").replace("&10", "&50").replace("fileID: 10", "fileID: 50"))
+        .unwrap()
+        .replace("fileID: 50202", "fileID: 10202")
+        .replace("m_Father: {fileID: 0}", "m_Father: {fileID: 101}")
+        .replace("Crate", "Lid");
+    let text = format!("{}{lid}", PREFAB.replace("m_Enabled: 1", "m_Enabled: 0"));
+    let scene = project(&[("Assets/Crate.prefab", &text), ("Assets/Red.mat", MAT)], None).unwrap();
+    assert_eq!(scene.nodes.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["Crate", "Lid"]);
+    assert_eq!(scene.shown(), [false, true]);
+    // The same in the files written, and what is off with all below it, and what a layer hides.
+    let (scene, seen) = crate::tests::hiding();
+    let read = read_package(&write_package(&scene, &Options::default()).unwrap().0, None).unwrap();
+    for (name, seen) in seen {
+        let at = read.nodes.iter().position(|n| n.name == name).unwrap();
+        assert_eq!(read.shown()[at], seen, "{name}");
+    }
+}
+
+/// Three objects that show one mesh: with a weight of its own, with the mesh's, and as the first.
+#[test]
+fn each_object_keeps_its_own_weights() {
+    let face = |id: u32, weights: &str| {
+        format!(
+            "--- !u!1 &{id}00\nGameObject:\n  m_Name: Face{id}\n  m_IsActive: 1\n--- !u!4 &{id}01\nTransform:\n  m_GameObject: {{fileID: {id}00}}\n  m_Father: {{fileID: 0}}\n--- !u!137 &{id}02\nSkinnedMeshRenderer:\n  m_GameObject: {{fileID: {id}00}}\n  m_Mesh: {{fileID: 4300000, guid: 22222222222222222222222222222222, type: 2}}\n  m_BlendShapeWeights:{weights}\n"
+        )
+    };
+    let text = ["%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n".into(), face(1, "\n  - 50"), face(2, " []"), face(3, "\n  - 50")].concat();
+    let scene = project(&[("Assets/Faces.prefab", &text), ("Assets/Fin.asset", &fin())], None).unwrap();
+    let weight = |node: usize| scene.meshes[scene.nodes[node].mesh.unwrap()].keys[0].weight;
+    assert_eq!([0, 1, 2].map(weight), [0.5, 0.0, 0.5]);
+    assert_eq!((scene.meshes.len(), scene.nodes[0].mesh), (2, scene.nodes[2].mesh));
+}
+
+/// The model of a package, as Unity gets it, has names it can tell apart and a box round all it
+/// shows.
+#[test]
+fn a_package_has_a_file_for_each_material_and_a_box_round_every_pose() {
+    let mut scene = sample();
+    let long = "Paint ".repeat(40);
+    scene.materials.iter_mut().for_each(|m| m.name = long.clone());
+    // Both keys at once move the last corner further than either: 100 + 50 + 12.5.
+    scene.meshes[0].keys.iter_mut().for_each(|k| k.weight = 1.0);
+    let files = package_files(&write_package(&scene, &Options::default()).unwrap().0).unwrap();
+    let materials: Vec<&String> = files.keys().filter(|f| f.ends_with(".mat")).collect();
+    assert_eq!(materials.len(), 3, "{materials:?}");
+    assert!(materials.iter().any(|m| m.ends_with(".002.mat")) && materials.iter().all(|m| m.rsplit('/').next().unwrap().len() < 250));
+    let prefab = files.iter().find(|(f, _)| f.ends_with(".prefab")).map(|(_, b)| String::from_utf8(b.clone()).unwrap()).unwrap();
+    let number = |line: &str| -> f64 {
+        let line = prefab.lines().map(str::trim).find(|l| l.starts_with(line)).unwrap();
+        line.split_once("x: ").unwrap().1.split_once(',').unwrap().0.parse().unwrap()
+    };
+    // In metres, with X mirrored.
+    let (center, half) = (number("m_Center"), number("m_Extent"));
+    assert!((center - half + 0.1625).abs() < 1e-9 && (center + half - 0.1).abs() < 1e-9, "{center} {half}");
+}
+
+/// A model names its image from its own folder, and gets none from outside the project.
+#[test]
+fn a_model_finds_its_images_in_the_project_only() {
+    let mut scene = sample();
+    scene.textures.truncate(1);
+    scene.materials[0].maps.remove(&Channel::Normal);
+    scene.textures[0].file = "Checker.png".into();
+    let (blend, _) = blend::write(&scene).unwrap();
+    let packed = blend::read(&blend, &mut crate::tests::nothing).unwrap();
+    assert!(!packed.textures[0].bytes.is_empty(), "packed in the file");
+    // An FBX file that has no image in it, only paths of the same length.
+    let mut empty = scene.clone();
+    empty.textures[0].bytes = Vec::new().into();
+    for (path, found) in [("../Art/a.png", true), ("../../../a.png", false), ("/etc/passwd.x", false)] {
+        empty.textures[0].file = "x".repeat(path.len() - 4) + ".png";
+        let (fbx, _) = fbx::write(&empty, &fbx::Options::default()).unwrap();
+        let from = empty.textures[0].file.as_bytes();
+        let mut fbx = fbx;
+        for at in 0..fbx.len() - from.len() {
+            if &fbx[at..at + from.len()] == from {
+                fbx[at..at + from.len()].copy_from_slice(path.as_bytes());
+            }
+        }
+        let files: HashMap<String, Vec<u8>> = [
+            ("Assets/Models/Box.fbx", fbx),
+            ("Assets/Models/Box.fbx.meta", format!("fileFormatVersion: 2\nguid: {}\n", GUID[0]).into_bytes()),
+            ("Assets/Art/a.png", crate::tests::PNG.to_vec()),
+        ]
+        .map(|(path, bytes)| (path.to_string(), bytes))
+        .into();
+        let mut asked = Vec::new();
+        let list: Vec<String> = files.keys().cloned().collect();
+        let mut load = |name: &str| {
+            asked.push(name.to_string());
+            files.get(name).cloned().ok_or_else(|| name.to_string())
+        };
+        let read = Project::open(&list, &mut load).unwrap().read(None).unwrap();
+        assert_eq!(!read.textures[0].bytes.is_empty(), found, "{path}: {:?}", read.notes);
+        assert!(asked.iter().all(|name| !name.contains("..") && !name.starts_with('/')), "{asked:?}");
+    }
+}
+
 /// A scene with the crate, a lamp with no shape and a shelf that holds the crate again.
 fn street() -> String {
     let object = |id: u32, name: &str, father: u32| {
@@ -283,16 +386,20 @@ fn models_are_chosen_from_the_files_and_from_the_hierarchy() {
 
 /// A triangle in the buffers of a mesh asset: positions and texture coordinates as 32-bit numbers,
 /// 16-bit indices, and a blend shape.
-#[test]
-fn a_mesh_asset_is_read_from_its_buffers() {
+fn fin() -> String {
     let vertices: [[f32; 5]; 3] = [[0.0, 0.0, 0.0, 0.0, 0.0], [0.0, 2.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0, 0.0]];
     let hex = |bytes: Vec<u8>| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
     let data = hex(vertices.as_flattened().iter().flat_map(|v| v.to_le_bytes()).collect());
     let none = "    - stream: 0\n      offset: 0\n      format: 0\n      dimension: 0\n";
-    let text = format!(
+    format!(
         "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!43 &4300000\nMesh:\n  m_Name: Fin\n  m_SubMeshes:\n  - serializedVersion: 2\n    firstByte: 0\n    indexCount: 3\n    topology: 0\n    baseVertex: 0\n    firstVertex: 0\n    vertexCount: 3\n  m_Shapes:\n    vertices:\n    - vertex: {{x: 0, y: 0.5, z: 0}}\n      normal: {{x: 0, y: 0, z: 0}}\n      tangent: {{x: 0, y: 0, z: 0}}\n      index: 1\n    shapes:\n    - firstVertex: 0\n      vertexCount: 1\n      hasNormals: 0\n      hasTangents: 0\n    channels:\n    - name: Grow\n      nameHash: 1\n      frameIndex: 0\n      frameCount: 1\n    fullWeights:\n    - 100\n  m_MeshCompression: 0\n  m_IndexFormat: 0\n  m_IndexBuffer: 000001000200\n  m_VertexData:\n    serializedVersion: 3\n    m_VertexCount: 3\n    m_Channels:\n    - stream: 0\n      offset: 0\n      format: 0\n      dimension: 3\n{}    - stream: 0\n      offset: 12\n      format: 0\n      dimension: 2\n    m_DataSize: 60\n    _typelessdata: {data}\n",
         none.repeat(3)
-    );
+    )
+}
+
+#[test]
+fn a_mesh_asset_is_read_from_its_buffers() {
+    let text = fin();
     let scene = project(&[("Assets/Fin.asset", &text)], None).unwrap();
     let mesh = &scene.meshes[0];
     let shown: Vec<[f64; 3]> = mesh.corners.iter().map(|&p| mesh.points[p as usize].map(|v| v + 0.0)).collect();
@@ -300,7 +407,32 @@ fn a_mesh_asset_is_read_from_its_buffers() {
     assert_eq!(shown, [[-1000.0, 0.0, 0.0], [0.0, 0.0, 2000.0], [0.0, 0.0, 0.0]]);
     assert_eq!(mesh.uvs[0].coords, [[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]]);
     assert_eq!((mesh.keys[0].name.as_str(), mesh.keys[0].offsets[0].1.map(|v| v + 0.0)), ("Grow", [0.0, 0.0, 500.0]));
-    assert!(project(&[("Assets/Fin.asset", &text.replace("m_MeshCompression: 0", "m_MeshCompression: 2"))], None).is_err());
+    // Numbers that say more than there is, or than a computer holds.
+    let whole = format!("indexCount: {}", usize::MAX);
+    let parts = format!("{}    vertexCount: 3\n", "    vertexCount: 3\n  - firstByte: 0\n    indexCount: 3\n    topology: 0\n".repeat(2));
+    for (from, to) in [
+        ("m_MeshCompression: 0", "m_MeshCompression: 2"),
+        ("frameIndex: 0", "frameIndex: 18446744073709551615"),
+        ("frameIndex: 0", "frameIndex: 7"),
+        ("firstVertex: 0\n      vertexCount: 1", "firstVertex: 18446744073709551615\n      vertexCount: 1"),
+        ("indexCount: 3", whole.as_str()),
+        ("      dimension: 3", "      dimension: 3\n    - stream: 0\n      offset: 18446744073709551600\n      format: 0\n      dimension: 3"),
+    ] {
+        assert!(text.contains(from), "{from}");
+        assert!(project(&[("Assets/Fin.asset", &text.replacen(from, to, 1))], None).is_err(), "{to}");
+    }
+    let several = project(&[("Assets/Fin.asset", &text.replacen("    vertexCount: 3\n", &parts, 1))], None).unwrap();
+    assert_eq!(several.meshes[0].face_count(), 3, "parts that share their indices");
+}
+
+/// A value may go on over very many lines, each of which is looked at once.
+#[test]
+fn a_long_value_is_read_to_its_end() {
+    let count = 200_000;
+    let text = format!("a: [{}0]\nb: \"x\\\n  y\"\nc: 'it''s\n  it'\nd: 1", "0,\n  ".repeat(count));
+    let yaml = super::yaml::parse(&text).unwrap();
+    assert_eq!(yaml.get("a").list().len(), count + 1);
+    assert_eq!([yaml.get("c").text(), yaml.get("d").text()], ["it's it", "1"]);
 }
 
 #[test]

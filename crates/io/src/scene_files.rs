@@ -13,7 +13,7 @@ use cad_geom::polygon_tube::tube;
 use cad_values::Vec3;
 use solidcraft_doc::{Document, ModelState};
 use solidcraft_scene_files::unity;
-use solidcraft_scene_files::{Channel, Map, Material, Mesh, Node, Pick, Split, Texture, UvLayer, blend, fbx, glb, obj};
+use solidcraft_scene_files::{Channel, Map, Material, Mesh, Node, Pick, Split, Texture, UvLayer, blend, fbx, glb, inside, obj};
 
 pub use solidcraft_scene_files::Scene;
 pub use solidcraft_scene_files::fbx::{Options as FbxOptions, Target as FbxTarget};
@@ -24,6 +24,7 @@ use crate::glb::{GlbBody, GlbMaterial, GlbNode, GlbOptions};
 use crate::urdf::DECAL_LIFT_MM;
 use crate::{GltfImport, IoError, Loader, Result, safe_zip};
 
+mod gltf_scene;
 mod unity_files;
 
 /// A kind of scene file.
@@ -37,7 +38,7 @@ pub enum SceneFormat {
     UnityAsset,
     /// A Unity project: its folder, or a `.zip` of it.
     UnityProject,
-    /// glTF binary, only written here.
+    /// glTF, written as its binary form.
     Glb,
     /// OBJ with its material library and images, only written here.
     Obj,
@@ -54,7 +55,7 @@ impl SceneFormat {
             "unitypackage" => Self::UnityPackage,
             "unity" | "prefab" => Self::UnityAsset,
             "unity-project" | "zip" => Self::UnityProject,
-            "glb" => Self::Glb,
+            "glb" | "gltf" => Self::Glb,
             "obj" => Self::Obj,
             _ => return None,
         })
@@ -62,12 +63,13 @@ impl SceneFormat {
 
     /// Whether [`read`] reads it.
     pub fn is_read(self) -> bool {
-        !matches!(self, Self::Glb | Self::Obj)
+        self != Self::Obj
     }
 }
 
 /// Reads a scene file. `path` is where it is, for a prefab or scene, which needs the project it is
-/// in; `load` reads the files beside it. `asset` names one asset of a Unity package or project.
+/// in; `load` reads the files beside it, and is asked for none outside their folder: the file may be
+/// anyone's. `asset` names one asset of a Unity package or project.
 ///
 /// # Errors
 /// Why the file can't be read, in words for its user.
@@ -76,9 +78,11 @@ pub fn read(bytes: &[u8], path: &str, asset: Option<&str>, load: Loader<'_>) -> 
     if asset.is_some() && !matches!(format, SceneFormat::UnityPackage | SceneFormat::UnityProject) {
         return Err(IoError::Invalid("`asset` names a part of a Unity package or project".into()));
     }
+    let mut beside = |name: &str| load(&inside("", name).ok_or("it is outside the folder of the file")?);
     let mut scene = match format {
-        SceneFormat::Fbx => fbx::read(bytes, fbx::Axes::File, load)?,
-        SceneFormat::Blender => blend::read(bytes, load)?,
+        SceneFormat::Fbx => fbx::read(bytes, fbx::Axes::File, &mut beside)?,
+        SceneFormat::Blender => blend::read(bytes, &mut beside)?,
+        SceneFormat::Glb => gltf_scene::read(bytes, load)?,
         SceneFormat::UnityAsset => UnityFiles::around(path)?.read(None)?,
         _ => UnityFiles::packed(bytes, format, path)?.read(asset)?,
     };
@@ -487,6 +491,15 @@ pub fn set_shape_keys(scene: &mut Scene, weights: &BTreeMap<String, f64>) -> Vec
         }
     }
     missing
+}
+
+/// What [`from_design`] gives of all of a design holds, without making its meshes.
+///
+/// # Errors
+/// The design has no bodies.
+pub fn holds_of_design(doc: &Document, model: &ModelState, world: &ModelState) -> Result<Holds> {
+    let [occurrences, bodies, meshes, materials] = crate::glb::design_counts(doc, model, world)?;
+    Ok(Holds { objects: occurrences + bodies, meshes, materials, ..Default::default() })
 }
 
 /// What a scene holds, for a reply.

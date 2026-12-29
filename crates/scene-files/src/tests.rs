@@ -123,7 +123,9 @@ pub(crate) fn same(got: &Scene, want: &Scene, loss: Loss) {
             g.parent.map(|p| got.nodes[p].name.as_str()).filter(|p| want.nodes.iter().any(|n| n.name == *p)),
             n.parent.map(|p| want.nodes[p].name.as_str())
         );
-        assert_eq!(g.visible, n.visible, "{}", n.name);
+        if n.mesh.is_some() {
+            assert_eq!(got.shown()[at], want.shown()[i], "{}", n.name);
+        }
         if !loss.layers {
             let names = |s: &Scene, n: &Node| n.layers.iter().map(|&l| s.layers[l].name.clone()).collect::<Vec<_>>();
             assert_eq!(names(got, g), names(want, n), "{}", n.name);
@@ -211,7 +213,7 @@ fn a_skewed_object_keeps_its_shape_at_the_top() {
     scene.nodes[1].local = Trs { rotation: [0.9, 0.0, 0.0, 0.4], scale: [1.0, 2.0, 1.0], ..Trs::IDENTITY }.matrix().unwrap();
     scene.nodes[1].local = affine::concat(&scene.nodes[1].local, &scene.nodes[0].local);
     let world = scene.worlds()[1];
-    let (flat, notes) = scene.clone().without_shear("FBX");
+    let (flat, notes) = scene.clone().without_shear("FBX").unwrap();
     assert!(notes.len() == 1 && notes[0].starts_with("\"Top\" is skewed, which FBX"), "{notes:?}");
     assert_eq!(flat.nodes[1].parent, None);
     let shape = &flat.meshes[flat.nodes[1].mesh.unwrap()];
@@ -261,4 +263,111 @@ fn a_name_is_made_safe_for_files_and_its_own() {
     }
     let mut names = Names::default();
     assert_eq!([names.unique("A", "x"), names.unique("a", "x"), names.unique("", "x"), names.unique(" ", "x")], ["A", "a.001", "x", "x.001"]);
+    // An image keeps its extension, whatever is cut or added, and the number stays before it.
+    let long = format!("{}.jpeg", "木".repeat(100));
+    let images = [names.image("a.png"), names.image("A.PNG"), names.image("a.jpg"), names.image("b"), names.image(&long)];
+    assert_eq!(images[..4], ["a.png", "A.001.PNG", "a.jpg", "b.png"]);
+    assert_eq!(images[4], format!("{}.jpeg", "木".repeat(66)));
+}
+
+/// A file can hold very many objects of one name; each is given its number at once.
+#[test]
+fn many_of_one_name_are_numbered_in_order() {
+    use crate::scene::Names;
+    let mut names = Names::up_to(8);
+    names.unique("Bolt.002", "x");
+    let mut last = String::new();
+    for _ in 0..100_000 {
+        last = names.unique("Bolt", "x");
+    }
+    assert_eq!(last, "B.100000");
+    assert_eq!([names.unique("Nut", "x"), names.unique("Nut", "x")], ["Nut", "Nut.001"]);
+}
+
+#[test]
+fn a_path_leads_no_further_than_the_top_folder() {
+    for (folder, name, want) in [
+        ("", "a.png", Some("a.png")),
+        ("", "textures\\.\\a.png", Some("textures/a.png")),
+        ("Assets/Models", "../Textures/a.png", Some("Assets/Textures/a.png")),
+        ("Assets", "../../a.png", None),
+        ("", "../a.png", None),
+        ("Assets", "/etc/passwd", None),
+        ("", "\\\\server\\a.png", None),
+        ("", "C:\\a.png", None),
+        ("", "a/..", None),
+    ] {
+        assert_eq!(inside(folder, name).as_deref(), want, "{name} in {folder}");
+    }
+}
+
+#[test]
+fn room_is_taken_before_a_mesh_is_copied() {
+    use crate::scene::Room;
+    // The box has 8 points, 24 corners in two UV layers and one of colours, and keys at 1 and 2 points.
+    let mut meshes = sample().meshes[..1].to_vec();
+    let one = Room { points: 8, corners: 24, layer_corners: 72, key_points: 3 };
+    let less = |change: fn(&mut Room)| {
+        let mut room = Room { ..one };
+        change(&mut room);
+        room
+    };
+    for mut room in [less(|r| r.points -= 1), less(|r| r.corners -= 1), less(|r| r.layer_corners -= 1), less(|r| r.key_points -= 1)] {
+        assert!(matches!(room.copy(&mut meshes, 0, |_| panic!("not made")), Err(Error::Limit(_))));
+        assert_eq!(meshes.len(), 1);
+    }
+    let mut room = Room { ..one };
+    assert_eq!(room.copy(&mut meshes, 0, |m| m.name = "Copy".into()).unwrap(), 1);
+    assert_eq!((room, meshes[1].name.as_str()), (Room { points: 0, corners: 0, layer_corners: 0, key_points: 0 }, "Copy"));
+}
+
+/// Objects that are hidden in each way there is, and which of them are seen: a hidden one hides what
+/// is below it, one that is not drawn and one in a hidden layer do not.
+pub(crate) fn hiding() -> (Scene, Vec<(&'static str, bool)>) {
+    let mesh = sample().meshes.pop().unwrap();
+    let node = |name: &str, parent| Node { parent, mesh: Some(0), layers: vec![0], ..Node::new(name) };
+    let nodes = vec![
+        Node { visible: false, ..node("Off", None) },
+        node("BelowOff", Some(0)),
+        Node { drawn: false, ..node("Undrawn", None) },
+        node("BelowUndrawn", Some(2)),
+        Node { drawn: false, ..node("AlsoUndrawn", Some(3)) },
+        Node { layers: vec![1], ..node("Filed", None) },
+        node("BelowFiled", Some(5)),
+        node("Plain", None),
+    ];
+    let layers = [("Seen", true), ("Unseen", false)].map(|(name, visible)| Layer { name: name.into(), parent: None, visible });
+    let scene = Scene { name: "Hiding".into(), nodes, meshes: vec![mesh], layers: layers.into(), ..Default::default() };
+    let seen = ["BelowUndrawn", "BelowFiled", "Plain"];
+    let expected = scene.nodes.iter().map(|n| n.name.as_str());
+    let all = ["Off", "BelowOff", "Undrawn", "BelowUndrawn", "AlsoUndrawn", "Filed", "BelowFiled", "Plain"];
+    assert!(expected.eq(all));
+    (scene, all.map(|name| (name, seen.contains(&name))).into())
+}
+
+#[test]
+fn what_is_hidden_alone_does_not_hide_what_is_below_it_in_any_format() {
+    let (scene, seen) = hiding();
+    let shown = |scene: &Scene| -> Vec<(String, bool)> {
+        let of = |name: &str| scene.nodes.iter().position(|n| n.name == name).unwrap();
+        seen.iter().map(|(name, _)| (name.to_string(), scene.shown()[of(name)])).collect()
+    };
+    let wanted = shown(&scene);
+    assert!(wanted.iter().map(|(name, seen)| (name.as_str(), *seen)).eq(seen.iter().copied()));
+    let mut files: Vec<(String, Scene)> = Vec::new();
+    for target in [fbx::Target::Any, fbx::Target::Blender, fbx::Target::Unity] {
+        for custom in [false, true] {
+            let (bytes, _) = fbx::write(&scene, &fbx::Options { target, custom }).unwrap();
+            files.push((format!("FBX for {target:?}, custom: {custom}"), fbx::read(&bytes, fbx::Axes::File, &mut nothing).unwrap()));
+        }
+    }
+    files.push(("Blender".into(), blend::read(&blend::write(&scene).unwrap().0, &mut nothing).unwrap()));
+    for (what, read) in files {
+        assert_eq!(shown(&read), wanted, "{what}");
+    }
+    // An object made skewless leaves the hidden one it was below.
+    let mut skewed = scene;
+    skewed.nodes[1].local = [[1.0, 0.5, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let (flat, _) = skewed.without_shear("FBX").unwrap();
+    assert_eq!((flat.nodes[1].parent, shown(&flat)), (None, wanted));
 }

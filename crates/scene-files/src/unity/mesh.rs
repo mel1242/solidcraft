@@ -2,6 +2,7 @@
 //! frame (metres, Y up, left-handed).
 
 use super::yaml::Yaml;
+use crate::scene::Room;
 use crate::{ColorLayer, Error, Mesh, Result, ShapeKey, UvLayer, limits};
 
 /// The vertex channels, by their place in the list.
@@ -88,7 +89,7 @@ impl<'a> Channels<'a> {
             if *dimension > 0 {
                 let end = offset.checked_add(width(*format)?.checked_mul(*dimension)?)?;
                 let slot = streams.get_mut(*stream)?;
-                slot.1 = slot.1.max(end.next_multiple_of(4));
+                slot.1 = slot.1.max(end.checked_next_multiple_of(4)?);
             }
         }
         // Streams follow one another, each at a multiple of 16.
@@ -154,7 +155,12 @@ pub(super) fn read(fields: &Yaml) -> Result<Mesh> {
         };
         let first = part.size("firstByte") / if wide { 4 } else { 2 };
         let base = part.size("baseVertex") as u32;
-        for face in 0..part.size("indexCount") / sides {
+        let faces = part.size("indexCount") / sides;
+        // The parts may name the same indices again and again.
+        if faces.saturating_mul(sides) > limits::MAX_CORNERS - mesh.corners.len().min(limits::MAX_CORNERS) {
+            return Err(Error::Limit(format!("the Unity mesh \"{name}\" has more than {} face corners", limits::MAX_CORNERS)));
+        }
+        for face in 0..faces {
             let corners: Option<Vec<u32>> =
                 (0..sides).map(|k| index(first.checked_add(face * sides + k)?)?.checked_add(base).filter(|v| (*v as usize) < count)).collect();
             mesh.corners.extend(corners.ok_or_else(|| bad(&name, "names a vertex that is not there"))?);
@@ -188,68 +194,29 @@ pub(super) fn read(fields: &Yaml) -> Result<Mesh> {
             mesh.uvs.push(UvLayer { name, coords: at_corners(&mesh, &coords) });
         }
     }
-    keys(fields.get("m_Shapes"), &mut mesh);
-    Ok(weld(mesh))
+    keys(fields.get("m_Shapes"), &mut mesh)?;
+    Ok(mesh.welded())
 }
 
-fn keys(shapes: &Yaml, mesh: &mut Mesh) {
+fn keys(shapes: &Yaml, mesh: &mut Mesh) -> Result<()> {
     let moved = shapes.get("vertices").list();
     let frames = shapes.get("shapes").list();
+    let mut room = Room::default();
     for channel in shapes.get("channels").list() {
+        let name = channel.get("name").text();
+        let missing = || bad(&mesh.name, &format!("has a blend shape \"{name}\" whose vertices are not there"));
         // The last frame is the shape at full weight.
-        let last = (channel.size("frameIndex") + channel.size("frameCount")).checked_sub(1);
-        let Some(frame) = last.and_then(|i| frames.get(i)) else { continue };
+        let end = channel.size("frameIndex").checked_add(channel.size("frameCount"));
+        let frame = end.and_then(|end| frames.get(end.checked_sub(1)?)).ok_or_else(missing)?;
         let first = frame.size("firstVertex");
-        let end = first.saturating_add(frame.size("vertexCount")).min(moved.len());
-        let offsets = moved
-            .get(first..end)
-            .unwrap_or_default()
+        let vertices = first.checked_add(frame.size("vertexCount")).and_then(|end| moved.get(first..end)).ok_or_else(missing)?;
+        room.take_key(vertices.len())?;
+        let offsets = vertices
             .iter()
             .map(|v| (v.size("index") as u32, v.get("vertex").reals(["x", "y", "z"], 0.0)))
             .filter(|(at, offset)| (*at as usize) < mesh.points.len() && *offset != [0.0; 3])
             .collect();
-        mesh.keys.push(ShapeKey { name: channel.get("name").text().to_string(), offsets, weight: 0.0 });
+        mesh.keys.push(ShapeKey { name: name.to_string(), offsets, weight: 0.0 });
     }
-}
-
-/// Unity gives each corner with its own normal or texture coordinate its own vertex; those at one
-/// place that move together are one point again, so that the surface is closed.
-fn weld(mut mesh: Mesh) -> Mesh {
-    use std::collections::HashMap;
-    let bits = |p: [f64; 3]| p.map(|v| (v + 0.0).to_bits());
-    let mut moves: Vec<Vec<(usize, [u64; 3])>> = vec![Vec::new(); mesh.points.len()];
-    for (k, key) in mesh.keys.iter().enumerate() {
-        for (at, offset) in &key.offsets {
-            if let Some(list) = moves.get_mut(*at as usize) {
-                list.push((k, bits(*offset)));
-            }
-        }
-    }
-    let mut places: HashMap<([u64; 3], Vec<(usize, [u64; 3])>), u32> = HashMap::new();
-    let mut points = Vec::new();
-    let to: Vec<u32> = mesh
-        .points
-        .iter()
-        .zip(moves)
-        .map(|(p, moves)| {
-            let next = points.len() as u32;
-            *places.entry((bits(*p), moves)).or_insert_with(|| {
-                points.push(*p);
-                next
-            })
-        })
-        .collect();
-    let place = |at: u32| to.get(at as usize).copied().unwrap_or(0);
-    for corner in &mut mesh.corners {
-        *corner = place(*corner);
-    }
-    for key in &mut mesh.keys {
-        for (at, _) in &mut key.offsets {
-            *at = place(*at);
-        }
-        key.offsets.sort_by_key(|(at, _)| *at);
-        key.offsets.dedup_by_key(|(at, _)| *at);
-    }
-    mesh.points = points;
-    mesh
+    Ok(())
 }

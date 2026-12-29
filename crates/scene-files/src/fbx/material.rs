@@ -3,7 +3,7 @@
 use super::preset::{Alpha, Looks};
 use super::tree::{Element, Value};
 use super::write::{Objects, color, el, int, number, one, p, settings, vector};
-use crate::scene::{Names, file_name};
+use crate::scene::Names;
 use crate::{Channel, Map, Material, Pick, Texture};
 
 /// The class of a 3ds Max Physical Material, by which readers know one.
@@ -15,7 +15,7 @@ pub(super) fn videos(textures: &[Texture], out: &mut Objects) -> Vec<(i64, Strin
     textures
         .iter()
         .map(|t| {
-            let file = names.unique(&file_name(&t.file, "Texture.png"), "Texture.png");
+            let file = names.image(&t.file);
             let body = vec![
                 one("Type", "Clip"),
                 settings(vec![p("Path", "KString", "XRefUrl", "", [file.as_str().into()])]),
@@ -76,8 +76,14 @@ pub(super) fn write_material(m: &Material, looks: Looks, images: &[(i64, String)
         if map.invert || !(map.pick == Pick::Color || alpha) {
             notes.push(format!("a texture of \"{}\" holds several values in one image, which FBX can't say: check it in the other program", m.name));
         }
+        if *channel == Channel::Opacity && map.pick == Pick::Color {
+            notes.push(format!(
+                "\"{}\" is as opaque as an image is bright, which Blender and Unity don't read from FBX: they use the image's alpha",
+                m.name
+            ));
+        }
         if let Some((video, file)) = images.get(map.texture) {
-            let texture = write_texture(map, file, out);
+            let texture = write_texture(map, *channel, file, out);
             out.link(*video, texture, None);
             out.link(texture, id, Some(drives));
             if looks != Looks::Phong {
@@ -144,10 +150,20 @@ fn physical(m: &Material, alpha: Alpha, light: [f64; 3], strength: f64) -> Vec<E
     list
 }
 
-fn write_texture(map: &Map, file: &str, out: &mut Objects) -> i64 {
+/// Where a material's alpha comes from in a texture, as FBX numbers it.
+pub(super) const ALPHA_FROM_BRIGHTNESS: i64 = 1;
+const ALPHA_FROM_ALPHA: i64 = 2;
+
+fn write_texture(map: &Map, channel: Channel, file: &str, out: &mut Objects) -> i64 {
     // The file places the texture on the coordinates, so its size is one over the repeats.
     let size = map.scale.map(|s| if s == 0.0 { 1.0 } else { 1.0 / s });
+    let (alpha, alpha_name) = match (map.pick, channel) {
+        (Pick::Alpha, _) => (ALPHA_FROM_ALPHA, "Alpha_Black"),
+        (Pick::Color, Channel::Opacity) => (ALPHA_FROM_BRIGHTNESS, "Alpha_Intensity"),
+        _ => (0, "None"),
+    };
     let list = vec![
+        p("AlphaSource", "enum", "", "", [alpha.into()]),
         p("CurrentTextureBlendMode", "enum", "", "", [0i64.into()]),
         p("UVSet", "KString", "", "", [map.uv.as_deref().unwrap_or("default").into()]),
         p("UseMaterial", "bool", "", "", [1i64.into()]),
@@ -166,7 +182,7 @@ fn write_texture(map: &Map, file: &str, out: &mut Objects) -> i64 {
         one("RelativeFilename", file),
         el("ModelUVTranslation", vec![map.offset[0].into(), map.offset[1].into()]),
         el("ModelUVScaling", vec![size[0].into(), size[1].into()]),
-        one("Texture_Alpha_Source", if map.pick == Pick::Alpha { "Alpha_Black" } else { "None" }),
+        one("Texture_Alpha_Source", alpha_name),
         el("Cropping", vec![0i64.into(); 4]),
     ];
     out.add("Texture", "Texture", file, "", body)

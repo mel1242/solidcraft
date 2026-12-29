@@ -1396,7 +1396,7 @@ crates/io/src/gerber_area.rs:turn components=2
 crates/io/src/glb.rs:add_to_budget triangles=1
 crates/io/src/glb.rs:arrays triangles=1
 crates/io/src/glb.rs:thickness components=3
-crates/io/src/gltf_in.rs:Reader::accessor normalized=1
+crates/io/src/gltf_in.rs:Buffers::accessor normalized=1
 crates/io/src/gltf_in.rs:Reader::primitive triangles=2
 crates/io/src/gltf_in.rs:split_rigid cross=1,dot=1,normalized=2
 crates/io/src/kicad_in.rs:Plate::add_mesh triangles=1

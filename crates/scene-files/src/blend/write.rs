@@ -649,7 +649,7 @@ impl<'s> Writer<'s> {
 pub fn write(scene: &Scene) -> Result<(Vec<u8>, Vec<String>)> {
     scene.check()?;
     // Metres, Blender's own unit; its axes are the scene's.
-    let (scene, mut notes) = scene.clone().in_frame(&Frame::BLENDER.from_scene())?.without_shear("Blender");
+    let (scene, mut notes) = scene.clone().in_frame(&Frame::BLENDER.from_scene())?.without_shear("Blender")?;
     let schema = Schema::new()?;
     let mut w = Writer { schema: &schema, out: b"BLENDER-v405".to_vec(), next: 0x1000 };
     let mut names = Names::up_to(LONGEST_NAME);
@@ -668,7 +668,7 @@ pub fn write(scene: &Scene) -> Result<(Vec<u8>, Vec<String>)> {
     }
     let mut names = Names::up_to(LONGEST_NAME);
     let objects = w.addresses(scene.nodes.len());
-    for (node, &at) in scene.nodes.iter().zip(&objects) {
+    for ((node, &at), reached) in scene.nodes.iter().zip(&objects).zip(scene.reached()) {
         let mut d = Datablock { data: Vec::new() };
         let mut o = Record::new(&schema, "Object")?;
         o.id("OB", &names.unique(&node.name, "Object"), 0)?;
@@ -690,7 +690,8 @@ pub fn write(scene: &Scene) -> Result<(Vec<u8>, Vec<String>)> {
         o.short("trackflag", 1)?;
         o.short("upflag", 2)?;
         o.short("rotmode", 1)?;
-        o.short("restrictflag", (!node.visible).into())?;
+        // Blender hides an object alone, not what is below it.
+        o.short("restrictflag", (!(reached && node.drawn)).into())?;
         o.ptr("parent", node.parent.and_then(|p| objects.get(p)).copied().unwrap_or(0))?;
         if let Some((mesh, shared)) = node.mesh.and_then(|m| Some((meshes.get(m)?, mesh_slots.get(m)?))) {
             o.short("type", 1)?;

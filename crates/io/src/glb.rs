@@ -367,6 +367,18 @@ pub(crate) fn design_parts(doc: &Document, model: &ModelState, world: &ModelStat
     parts_with(doc, model, world, bodies, opts, mesh_on_threads)
 }
 
+/// How many occurrences' nodes, bodies, meshes and materials [`design_parts`] gives for all of a
+/// design, without making a mesh.
+pub(crate) fn design_counts(doc: &Document, model: &ModelState, world: &ModelState) -> Result<[usize; 4]> {
+    let options = GlbOptions { quality: MeshQuality::default(), hierarchy: true, glass: BTreeMap::new() };
+    let mut meshes = 0;
+    let (tree, bodies, materials) = parts_with(doc, model, world, &[], &options, |jobs, _| {
+        meshes = jobs.len();
+        Ok(vec![Mesh::default(); jobs.len()])
+    })?;
+    Ok([tree.len(), bodies.len(), meshes, materials.len()])
+}
+
 /// The occurrence nodes, bodies and materials of an export.
 type Parts = (Vec<GlbNode>, Vec<GlbBody>, Vec<GlbMaterial>);
 

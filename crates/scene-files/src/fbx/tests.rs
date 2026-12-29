@@ -256,6 +256,61 @@ fn an_object_enlarged_for_its_unit_is_brought_to_its_size() {
     }
 }
 
+/// A sheet below one stretched twice along X, itself turned a quarter about Z; `inherit` says how it
+/// takes that stretch. Where its corner (2, 0, 0) cm goes, less where its origin does.
+#[test]
+fn a_turned_object_takes_its_parents_stretch_as_the_file_says() {
+    let corner = |inherit: &str| {
+        let text = TEXT
+            .replace(
+                "\tMaterial: 300",
+                "\tModel: 400, \"Model::Parent\", \"Null\" {\n\t\tProperties70:  {\n\t\t\tP: \"Lcl Scaling\", \"Lcl Scaling\", \"\", \"A\",2,1,1\n\t\t}\n\t}\n\tMaterial: 300",
+            )
+            .replace("C: \"OO\",200,0", "C: \"OO\",400,0\n\tC: \"OO\",200,400")
+            .replace("P: \"Lcl Rotation\"", &format!("{inherit}P: \"Lcl Rotation\""));
+        let scene = back(text.as_bytes()).unwrap();
+        let at = scene.nodes.iter().position(|n| n.name == "Sheet").unwrap();
+        let mesh = &scene.meshes[0];
+        let [a, b] = [0, 1].map(|p| cad_geom::affine::apply_point(&scene.worlds()[at], mesh.points[p]));
+        // Up is Y there and Z here.
+        [b[0] - a[0], b[2] - a[2], b[1] - a[1]].map(|v| (v * 1e6).round() / 1e6 + 0.0)
+    };
+    let kind = |n: u8| format!("P: \"InheritType\", \"enum\", \"\", \"\",{n}\n\t\t\t");
+    // Its X points along the parent's Y, which is not stretched.
+    assert_eq!(corner(""), [0.0, 20.0, 0.0]);
+    assert_eq!(corner(&kind(1)), [0.0, 20.0, 0.0]);
+    // The stretch is along its own X.
+    assert_eq!(corner(&kind(0)), [0.0, 40.0, 0.0]);
+    // It does not take the parent's own stretch.
+    assert_eq!(corner(&kind(2)), [0.0, 20.0, 0.0]);
+}
+
+/// A material's image for its opacity and how strongly its normal map bends, down to not at all.
+#[test]
+fn a_flat_normal_map_and_where_an_opacity_comes_from_are_kept() {
+    let mut scene = sample();
+    scene.materials[0].maps.get_mut(&Channel::Normal).unwrap().strength = 0.0;
+    scene.materials[1].maps.insert(Channel::Opacity, Map::new(1));
+    scene.materials[2].maps.insert(Channel::Opacity, Map { pick: Pick::Alpha, ..Map::new(1) });
+    let (bytes, notes) = write(&scene, &Options::default()).unwrap();
+    assert!(notes.iter().any(|n| n.starts_with("\"Steel\" is as opaque as an image is bright")), "{notes:?}");
+    let read = back(&bytes).unwrap();
+    assert_eq!(read.materials[0].maps[&Channel::Normal].strength, 0.0);
+    assert_eq!([1, 2].map(|m| read.materials[m].maps[&Channel::Opacity].pick), [Pick::Color, Pick::Alpha]);
+}
+
+/// A value that goes on past the end of its element, into the next one.
+#[test]
+fn a_value_keeps_within_its_element() {
+    let texts = ["One", "Two"].map(|name| Element { name: name.into(), values: vec![Value::Raw(vec![7; 40])], ..Default::default() });
+    let mut bytes = tree::write(7400, &texts).unwrap();
+    assert_eq!(tree::read(&bytes).unwrap().1.children.len(), 2);
+    let length = bytes.windows(4).position(|w| w == 40u32.to_le_bytes()).unwrap();
+    assert_eq!(bytes[length - 1], b'R');
+    bytes[length] = 41;
+    assert!(tree::read(&bytes).is_err());
+}
+
 #[test]
 fn hostile_fbx_never_panics() {
     for target in [Target::Blender, Target::Unity] {

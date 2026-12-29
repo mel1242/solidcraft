@@ -4,7 +4,9 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+use cad_geom::Aabb3;
 use cad_geom::trs::Trs;
+use cad_values::Vec3;
 use solidcraft_color::srgb;
 
 use super::hash::{file_id, guid};
@@ -208,7 +210,8 @@ fn assets(scene: &Scene, options: &Options, layers: Option<&Layered>) -> Result<
     scene.check()?;
     let title = file_name(&scene.name, "SolidCraft");
     let base = format!("Assets/{title}");
-    let (mut scene, mut notes) = scene.clone().without_shear("Unity");
+    // A Unity layer hides nothing, so what one hides says so itself.
+    let (mut scene, mut notes) = scene.clone().hidden_without_layers().without_shear("Unity")?;
     // Unity finds a model's parts by name, so each has one of its own; a mesh is known by the
     // first object that shows it.
     let mut names = Names::default();
@@ -222,7 +225,7 @@ fn assets(scene: &Scene, options: &Options, layers: Option<&Layered>) -> Result<
     }
     let mut names = Names::default();
     for material in &mut scene.materials {
-        material.name = file_name(&names.unique(&file_name(&material.name, "Material"), "Material"), "Material");
+        material.name = names.unique(&file_name(&material.name, "Material"), "Material");
     }
     let mut out = vec![folder(&base)];
     if !scene.textures.is_empty() {
@@ -269,9 +272,7 @@ fn write_textures(scene: &Scene, base: &str, out: &mut Vec<Asset>) -> Vec<Option
         let normal = used(&[Channel::Normal]);
         let color = used(&[Channel::Color, Channel::Emission])
             || !(normal || used(&[Channel::Metallic, Channel::Roughness, Channel::Occlusion, Channel::Opacity]));
-        let whole = file_name(&texture.file, "Texture.png");
-        let (stem, extension) = whole.rsplit_once('.').unwrap_or((&whole, "png"));
-        let path = format!("{base}/Textures/{}.{extension}", names.unique(stem, "Texture"));
+        let path = format!("{base}/Textures/{}", names.image(&texture.file));
         let importer = format!(
             "TextureImporter:\n  serializedVersion: 12\n  externalObjects: {{}}\n  mipmaps:\n    enableMipMap: 1\n    sRGBTexture: {}\n  bumpmap:\n    convertToNormalMap: 0\n  isReadable: 0\n  textureType: {}\n  textureShape: 1\n  alphaUsage: 1\n  alphaIsTransparency: 0\n",
             u8::from(color),
@@ -500,13 +501,16 @@ fn prefab(scene: &Scene, title: &str, model: &str, materials: &[String], layers:
                     None => list.push_str("  - {fileID: 10303, guid: 0000000000000000f000000000000000, type: 0}\n"),
                 }
             }
-            let seen = "  m_Enabled: 1\n  m_CastShadows: 1\n  m_ReceiveShadows: 1\n  m_DynamicOccludee: 1\n  m_LightProbeUsage: 1\n  m_ReflectionProbeUsage: 1\n  m_RenderingLayerMask: 1\n";
+            let on = u8::from(node.drawn);
+            let seen = "\n  m_CastShadows: 1\n  m_ReceiveShadows: 1\n  m_DynamicOccludee: 1\n  m_LightProbeUsage: 1\n  m_ReflectionProbeUsage: 1\n  m_RenderingLayerMask: 1\n";
             if mesh.keys.is_empty() {
                 let (filter, renderer) = (id("MeshFilter", &node.name), id("MeshRenderer", &node.name));
                 parts.push((filter, format!("--- !u!33 &{filter}\nMeshFilter:\n{own}  m_GameObject: {{fileID: {game}}}\n  m_Mesh: {shape}\n")));
                 parts.push((
                     renderer,
-                    format!("--- !u!23 &{renderer}\nMeshRenderer:\n{own}  m_GameObject: {{fileID: {game}}}\n{seen}  m_Materials:\n{list}"),
+                    format!(
+                        "--- !u!23 &{renderer}\nMeshRenderer:\n{own}  m_GameObject: {{fileID: {game}}}\n  m_Enabled: {on}{seen}  m_Materials:\n{list}"
+                    ),
                 ));
             } else {
                 let renderer = id("SkinnedMeshRenderer", &node.name);
@@ -517,7 +521,7 @@ fn prefab(scene: &Scene, title: &str, model: &str, materials: &[String], layers:
                 parts.push((
                     renderer,
                     format!(
-                        "--- !u!137 &{renderer}\nSkinnedMeshRenderer:\n{own}  m_GameObject: {{fileID: {game}}}\n{seen}  m_Materials:\n{list}  serializedVersion: 2\n  m_Quality: 0\n  m_UpdateWhenOffscreen: 0\n  m_SkinnedMotionVectors: 1\n  m_Mesh: {shape}\n  m_Bones: []\n  m_BlendShapeWeights:\n{weights}  m_RootBone: {{fileID: 0}}\n  m_AABB:\n    m_Center: {{x: {cx}, y: {cy}, z: {cz}}}\n    m_Extent: {{x: {hx}, y: {hy}, z: {hz}}}\n  m_DirtyAABB: 0\n"
+                        "--- !u!137 &{renderer}\nSkinnedMeshRenderer:\n{own}  m_GameObject: {{fileID: {game}}}\n  m_Enabled: {on}{seen}  m_Materials:\n{list}  serializedVersion: 2\n  m_Quality: 0\n  m_UpdateWhenOffscreen: 0\n  m_SkinnedMotionVectors: 1\n  m_Mesh: {shape}\n  m_Bones: []\n  m_BlendShapeWeights:\n{weights}  m_RootBone: {{fileID: 0}}\n  m_AABB:\n    m_Center: {{x: {cx}, y: {cy}, z: {cz}}}\n    m_Extent: {{x: {hx}, y: {hy}, z: {hz}}}\n  m_DirtyAABB: 0\n"
                     ),
                 ));
             }
@@ -533,23 +537,14 @@ fn limits(slots: usize) -> usize {
     slots.max(1)
 }
 
-/// The middle and half size of a mesh's box, over every shape key at full weight.
+/// The middle and half size of a mesh's box: at the weights it is shown with, and with each shape
+/// key alone at full weight.
 fn extent(mesh: &Mesh) -> ([f64; 3], [f64; 3]) {
-    let (mut low, mut high) = ([f64::MAX; 3], [f64::MIN; 3]);
-    let posed = mesh.keys.iter().map(|key| mesh.posed(|k| f64::from(u8::from(std::ptr::eq(k, key)))));
-    for point in std::iter::once(mesh.points.clone()).chain(posed).flatten() {
-        for ((v, low), high) in point.iter().zip(&mut low).zip(&mut high) {
-            *low = low.min(*v);
-            *high = high.max(*v);
-        }
+    let mut bounds = Aabb3::EMPTY;
+    let alone = mesh.keys.iter().map(|key| mesh.posed(|k| f64::from(u8::from(std::ptr::eq(k, key)))));
+    for [x, y, z] in [mesh.points.clone(), mesh.posed(|k| k.weight)].into_iter().chain(alone).flatten() {
+        bounds.add(Vec3::new(x, y, z));
     }
-    if mesh.points.is_empty() {
-        return ([0.0; 3], [0.0; 3]);
-    }
-    let (mut center, mut half) = ([0.0; 3], [0.0; 3]);
-    for (((c, h), low), high) in center.iter_mut().zip(&mut half).zip(low).zip(high) {
-        *c = (low + high) / 2.0;
-        *h = (high - low) / 2.0;
-    }
-    (center, half)
+    let array = |v: Vec3| [v.x, v.y, v.z];
+    (array(bounds.center()), array(bounds.size() * 0.5))
 }

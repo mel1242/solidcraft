@@ -86,6 +86,49 @@ fn parts_of_an_image_and_their_inverse_come_back() {
     assert_eq!(of(2, Channel::Opacity), Some((Pick::Alpha, false)));
 }
 
+/// Which mix of an image and its inverse a file says, by the number of its Invert node.
+#[test]
+fn an_image_is_inverted_as_far_as_its_node_says() {
+    let mut scene = sample();
+    scene.materials[1].maps.insert(Channel::Roughness, Map { invert: true, ..Map::new(1) });
+    let (bytes, _) = write(&scene).unwrap();
+    // The factor is the only socket whose number is 1 and whose range ends there, after its name.
+    let file = dna::File::read(&bytes).unwrap();
+    let sockets: Vec<usize> = file
+        .blocks
+        .iter()
+        .filter(|b| b.code == "DATA" && file.structs[b.sdna].name == "bNodeSocketValueFloat")
+        .map(|b| b.bytes.as_ptr() as usize - bytes.as_ptr() as usize)
+        .collect();
+    let value = file.structure("bNodeSocketValueFloat").unwrap().fields["value"].offset;
+    let inverted = |share: f32| {
+        let mut results = Vec::new();
+        for at in &sockets {
+            let mut bytes = bytes.clone();
+            bytes[at + value..at + value + 4].copy_from_slice(&share.to_le_bytes());
+            let read = back(&bytes).unwrap();
+            let map = &read.materials[1].maps[&Channel::Roughness];
+            results.push((map.invert, read.notes.iter().any(|n| n.contains("inverted in part"))));
+        }
+        results
+    };
+    assert_eq!(inverted(0.0).iter().filter(|r| **r == (false, false)).count(), 1, "one socket is the factor");
+    assert_eq!(inverted(0.75).iter().filter(|r| **r == (true, true)).count(), 1);
+    assert_eq!(inverted(0.25).iter().filter(|r| **r == (false, true)).count(), 1);
+    assert!(inverted(1.0).iter().all(|r| *r == (true, false)));
+}
+
+/// Before 3.6 each face says where its corners are.
+#[test]
+fn faces_keep_to_their_own_corners() {
+    let (starts, corners, faces) = read::kept_faces_of(&[(0, 3), (3, 2), (5, 4)], 9).unwrap();
+    assert_eq!((starts, corners, faces), (vec![0, 3, 7], vec![0, 1, 2, 5, 6, 7, 8], vec![0, 2]));
+    assert!(read::kept_faces_of(&[(0, 4), (6, 4)], 9).is_err(), "past the end");
+    assert!(read::kept_faces_of(&[(0, usize::MAX), (1, usize::MAX)], 9).is_err());
+    let shared = read::kept_faces_of(&vec![(0, 1000); 1_000_000], 1000);
+    assert!(shared.unwrap_err().to_string().contains("share their corners"));
+}
+
 #[test]
 fn hostile_blender_files_never_panic() {
     hostile(&write(&sample()).unwrap().0, back);

@@ -84,7 +84,8 @@ impl Objects {
 pub fn write(scene: &Scene, options: &Options) -> Result<(Vec<u8>, Vec<String>)> {
     scene.check()?;
     let preset = options.preset();
-    let (mut scene, mut notes) = scene.clone().in_frame(&preset.frame.from_scene())?.without_shear("FBX");
+    // Blender and Unity don't read display layers, so what one hides says so itself.
+    let (mut scene, mut notes) = scene.clone().hidden_without_layers().in_frame(&preset.frame.from_scene())?.without_shear("FBX")?;
     preset.fit(&mut scene, &mut notes);
     let mut out = Objects::default();
     let images = videos(&scene.textures, &mut out);
@@ -94,17 +95,22 @@ pub fn write(scene: &Scene, options: &Options) -> Result<(Vec<u8>, Vec<String>)>
     }
     let meshes: Vec<i64> = scene.meshes.iter().map(|mesh| write_mesh(mesh, &mut out)).collect();
     let mut nodes: Vec<i64> = Vec::with_capacity(scene.nodes.len());
-    for node in &scene.nodes {
+    let shown = scene.shown();
+    for (node, seen) in scene.nodes.iter().zip(&shown) {
         let parts = Scene::parts(node);
         let turn = quaternion_matrix(parts.rotation).map_or([0.0; 3], |m| matrix_turns_xyz(&m)).map(f64::to_degrees);
-        let list = vec![
+        let mut list = vec![
             p("InheritType", "enum", "", "", [1i64.into()]),
             int("DefaultAttributeIndex", 0),
             vector("Lcl Translation", "Lcl Translation", parts.translation),
             vector("Lcl Rotation", "Lcl Rotation", turn),
             vector("Lcl Scaling", "Lcl Scaling", parts.scale),
-            p("Visibility", "Visibility", "", "A", [f64::from(u8::from(node.visible)).into()]),
+            p("Visibility", "Visibility", "", "A", [f64::from(u8::from(node.visible && node.drawn)).into()]),
         ];
+        // Hidden with its parent, unless it says otherwise.
+        if *seen && node.parent.and_then(|p| shown.get(p)) == Some(&false) {
+            list.push(p("Visibility Inheritance", "Visibility Inheritance", "", "", [0i64.into()]));
+        }
         let kind = if node.mesh.is_some() { "Mesh" } else { "Null" };
         let body = vec![one("Version", 232), settings(list), one("Shading", Value::Flag(true)), one("Culling", "CullingOff")];
         let id = out.add("Model", "Model", &node.name, kind, body);

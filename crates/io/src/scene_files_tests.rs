@@ -99,6 +99,148 @@ fn a_glb_with_shape_keys_opens() {
     assert!(read.import.looks.iter().flatten().any(|l| l.name == "Grey"));
 }
 
+/// What a GLB made from a scene has comes back: shape keys and their weights, texture coordinates,
+/// images, materials and what is hidden, on meshes whose points are shared again.
+#[test]
+fn a_scene_comes_back_from_a_glb() {
+    let mut want = scene();
+    let coords = (0..24).map(|c| [f64::from(c % 4) * 0.25, f64::from(c / 4) * 0.125]).collect::<Vec<_>>();
+    let mesh = &mut want.meshes[0];
+    mesh.keys[0].weight = 0.25;
+    mesh.keys.push(ShapeKey { name: "Corner".into(), offsets: vec![(0, [-1.0, 0.0, 0.0])], weight: 0.0 });
+    mesh.uvs = vec![UvLayer { name: "UVMap".into(), coords: coords.clone() }, UvLayer { name: "UVMap2".into(), coords }];
+    mesh.colors = vec![solidcraft_scene_files::ColorLayer { name: "Color".into(), colors: vec![[0.25, 0.5, 1.0, 1.0]; 24] }];
+    mesh.smooth = vec![false; 6];
+    let placed = Map { offset: [0.25, 0.5], scale: [2.0, 4.0], turn: 0.5, uv: Some("UVMap2".into()), ..Map::new(0) };
+    let red = &mut want.materials[0];
+    red.color = [1.0; 3];
+    red.opacity = 0.5;
+    red.maps.insert(Channel::Color, placed.clone());
+    red.maps.insert(Channel::Opacity, Map { pick: Pick::Alpha, ..placed });
+    red.maps.insert(Channel::Metallic, Map { pick: Pick::Blue, ..Map::new(0) });
+    red.maps.insert(Channel::Roughness, Map { pick: Pick::Green, ..Map::new(0) });
+    (red.metallic, red.roughness) = (1.0, 1.0);
+    let grey = &mut want.materials[1];
+    (grey.metallic, grey.roughness, grey.ior, grey.transmission, grey.emission) = (0.25, 0.75, 1.25, 0.5, [0.0, 2.0, 4.0]);
+    // An object that hides its own mesh only.
+    want.nodes.push(Node { parent: Some(0), mesh: Some(0), slots: vec![None], ..Node::new("Lid") });
+    want.nodes[0].drawn = false;
+    let (files, notes) = write(&want, SceneFormat::Glb, "store", &WriteOptions::default()).unwrap();
+    assert!(notes.is_empty(), "{notes:?}");
+    let got = read(&files[0].1, "store.glb", None, &mut nothing).unwrap();
+    assert!(got.notes.is_empty(), "{:?}", got.notes);
+    let image = |scene: &Scene| (scene.textures.len(), scene.textures[0].name.clone(), scene.textures[0].bytes.clone());
+    assert_eq!((got.name.as_str(), image(&got)), ("Store", image(&want)));
+    for (a, b) in got.materials.iter().zip(&want.materials) {
+        assert_eq!((&a.name, a.maps.keys().collect::<Vec<_>>()), (&b.name, b.maps.keys().collect()));
+        let numbers =
+            |m: &Material| [m.color.to_vec(), m.emission.to_vec(), vec![m.opacity, m.metallic, m.roughness, m.ior, m.transmission]].concat();
+        assert!(numbers(a).iter().zip(numbers(b)).all(|(a, b)| (a - b).abs() < 1e-6), "{a:?}");
+        for (a, b) in a.maps.values().zip(b.maps.values()) {
+            assert_eq!((a.pick, &a.uv), (b.pick, &b.uv));
+            let numbers = |m: &Map| [m.offset[0], m.offset[1], m.scale[0], m.scale[1], m.turn];
+            assert!(numbers(a).iter().zip(numbers(b)).all(|(a, b)| (a - b).abs() < 1e-6), "{a:?}");
+        }
+    }
+    let seen = |scene: &Scene| -> Vec<(String, bool)> {
+        let nodes = scene.nodes.iter().zip(scene.shown()).filter(|(n, _)| n.mesh.is_some());
+        nodes.map(|(n, shown)| (n.name.clone(), shown)).collect::<BTreeSet<_>>().into_iter().collect()
+    };
+    assert_eq!(seen(&got), seen(&want));
+    let of = |scene: &Scene, name: &str| scene.nodes.iter().position(|n| n.name == name && n.mesh.is_some()).unwrap();
+    for name in ["Crate", "Spare", "Lid"] {
+        let (a, b) = (of(&got, name), of(&want, name));
+        let [(mesh, world), (wanted, there)] = [(&got, a), (&want, b)].map(|(s, at)| (&s.meshes[s.nodes[at].mesh.unwrap()], s.worlds()[at]));
+        assert_eq!((mesh.points.len(), mesh.face_count()), (8, 12), "each square is two triangles");
+        let keys = |m: &Mesh| m.keys.iter().map(|k| (k.name.clone(), k.weight, k.offsets.len())).collect::<Vec<_>>();
+        assert_eq!(keys(mesh), keys(wanted));
+        // Where each corner is with its keys, and what it holds, whatever the order of the triangles.
+        let corners = |m: &Mesh, world: &affine::Matrix| -> BTreeSet<[i64; 11]> {
+            let points = m.posed(|k| k.weight);
+            let normals = m.shown_normals();
+            let whole = |v: f64| (v * 1000.0).round() as i64;
+            (0..m.corners.len())
+                .map(|c| {
+                    let [x, y, z] = affine::apply_point(world, points[m.corners[c] as usize]);
+                    let ([u, v], [s, t], [i, j, k], color) = (m.uvs[0].coords[c], m.uvs[1].coords[c], normals[c], m.colors[0].colors[c][0]);
+                    [x, y, z, u, v, s, t, i, j, k, color].map(whole)
+                })
+                .collect()
+        };
+        assert_eq!(corners(mesh, &world), corners(wanted, &there), "{name}");
+    }
+    let slots = |scene: &Scene| scene.nodes[of(scene, "Crate")].slots.clone();
+    assert_eq!(slots(&got), slots(&want));
+}
+
+/// Files cut short and changed, and ones that name what is not there, are refused or read whole.
+#[test]
+fn hostile_glb_scenes_never_panic() {
+    let bytes = write(&scene(), SceneFormat::Glb, "store", &WriteOptions::default()).unwrap().0.remove(0).1;
+    let read = |bytes: &[u8]| {
+        if let Ok(scene) = read(bytes, "store.glb", None, &mut nothing) {
+            scene.check().unwrap();
+        }
+    };
+    for at in (0..bytes.len()).step_by((bytes.len() / 300).max(1)) {
+        read(&bytes[..at]);
+        for value in [0xff, b'9', b'"', 0] {
+            let mut changed = bytes.clone();
+            changed[at] = value;
+            read(&changed);
+        }
+    }
+    let json = |change: &dyn Fn(&mut serde_json::Value)| {
+        let size = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let mut doc: serde_json::Value = serde_json::from_slice(&bytes[20..20 + size]).unwrap();
+        change(&mut doc);
+        crate::gltf_in::glb_container(doc.to_string().as_bytes(), &bytes[28 + size..])
+    };
+    let changes: [&dyn Fn(&mut serde_json::Value); 7] = [
+        &|d| d["textures"][0]["source"] = 9.into(),
+        &|d| d["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"]["index"] = 9.into(),
+        &|d| d["images"][0] = serde_json::json!({"uri": "../secret.png"}),
+        &|d| d["images"][0]["bufferView"] = 99.into(),
+        &|d| d["meshes"][0]["primitives"][0]["targets"][0]["POSITION"] = 0.into(),
+        &|d| d["nodes"][0]["children"] = serde_json::json!([0]),
+        &|d| d["materials"] = serde_json::Value::Null,
+    ];
+    changes.iter().for_each(|change| read(&json(change)));
+    let mut asked = Vec::new();
+    let outside = json(&|d| d["images"][0] = serde_json::json!({"uri": "../secret.png"}));
+    let scene = super::read(&outside, "store.glb", None, &mut |name| {
+        asked.push(name.to_string());
+        Err(name.into())
+    });
+    let scene = scene.unwrap();
+    assert!(asked.is_empty() && scene.textures[0].bytes.is_empty() && scene.notes[0].contains("not found"), "{asked:?} {:?}", scene.notes);
+}
+
+/// An FBX file that names an image outside its own folder, by both ways there are.
+#[test]
+fn a_file_gets_no_image_from_outside_its_folder() {
+    let mut scene = scene();
+    scene.textures[0].bytes = Vec::new().into();
+    for path in ["../../private.png", "/home/me/priv.png", "C:\\Users\\priv.png"] {
+        scene.textures[0].file = "x".repeat(path.len() - 4) + ".png";
+        let mut bytes = write(&scene, SceneFormat::Fbx, "store", &WriteOptions::default()).unwrap().0.remove(0).1;
+        let from = scene.textures[0].file.clone().into_bytes();
+        for at in 0..bytes.len() - from.len() {
+            if bytes[at..].starts_with(&from) {
+                bytes[at..at + from.len()].copy_from_slice(path.as_bytes());
+            }
+        }
+        let mut asked = Vec::new();
+        let read = read(&bytes, "store.fbx", None, &mut |name| {
+            asked.push(name.to_string());
+            Ok(vec![1])
+        });
+        // Only its name beside the file is looked for.
+        assert_eq!(asked, [path.rsplit(['/', '\\']).next().unwrap()]);
+        assert_eq!(&*read.unwrap().textures[0].bytes, [1]);
+    }
+}
+
 /// Parts that are open anyway, or closed on their own, are a body for each material.
 #[test]
 fn a_mesh_is_cut_up_by_material_when_that_opens_nothing() {
@@ -147,7 +289,8 @@ fn a_unity_project_reads_from_its_folder_its_zip_and_a_prefab_in_it() {
     let folder = dir.to_string_lossy().into_owned();
     assert!(is_unity_project(&folder) && !is_unity_project(&dir.join("Assets").to_string_lossy()));
     let prefab = files.iter().find(|(p, _)| p.ends_with(".prefab")).unwrap().0.clone();
-    let zip = zipped(&files, "Store Project").unwrap();
+    // In a folder whose name ends as the one that is looked for.
+    let zip = zipped(&files, "MyAssets/Store Project").unwrap();
     let from_prefab = dir.join(&prefab).to_string_lossy().into_owned();
     for scene in [
         UnityFiles::open(&folder).unwrap().read(None).unwrap(),

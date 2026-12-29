@@ -152,7 +152,7 @@ pub type Loader<'a> = &'a mut dyn FnMut(&str) -> std::result::Result<Vec<u8>, St
 /// STEP and import files ([`crate::limits`], #17446).
 pub fn read_gltf(bytes: &[u8], file: &str, load: Loader<'_>) -> Result<GltfImport> {
     crate::limits::check(crate::limits::Kind::Step, bytes.len() as u64).map_err(|e| IoError::Invalid(format!("glTF {e}")))?;
-    let (json, blob) = if bytes.starts_with(b"glTF") { split_glb(bytes)? } else { (bytes, None) };
+    let (json, blob) = split(bytes)?;
     let doc = parse_document(json)?;
     let stem = std::path::Path::new(file)
         .file_stem()
@@ -161,7 +161,7 @@ pub fn read_gltf(bytes: &[u8], file: &str, load: Loader<'_>) -> Result<GltfImpor
         .unwrap_or_else(|| "Mesh".into());
     let mut reader = Reader {
         doc: &doc,
-        buffers: Buffers { blob, data: HashMap::new(), total: 0, load },
+        buffers: Buffers::new(blob, load),
         meshes: Vec::new(),
         looks: Vec::new(),
         plan: MeshPlan::default(),
@@ -173,7 +173,6 @@ pub fn read_gltf(bytes: &[u8], file: &str, load: Loader<'_>) -> Result<GltfImpor
         key_work: 0,
         vertices: 0,
         triangles: 0,
-        sparse_zero_bytes: 0,
         skipped: Vec::new(),
         non_triangles: 0,
         degenerate: 0,
@@ -235,6 +234,11 @@ pub fn read_gltf(bytes: &[u8], file: &str, load: Loader<'_>) -> Result<GltfImpor
         plan: reader.plan,
         looks: reader.looks,
     })
+}
+
+/// The JSON of a `.glb` or `.gltf` file, and the binary chunk of the first.
+pub(crate) fn split(bytes: &[u8]) -> Result<(&[u8], Option<&[u8]>)> {
+    if bytes.starts_with(b"glTF") { split_glb(bytes) } else { Ok((bytes, None)) }
 }
 
 /// The JSON and binary chunks of a GLB container.
@@ -327,7 +331,7 @@ fn check_json_budget(json: &[u8], max_items: usize, mut max_values: usize) -> st
 }
 
 /// The checked glTF document.
-fn parse_document(json: &[u8]) -> Result<gltf::Document> {
+pub(crate) fn parse_document(json: &[u8]) -> Result<gltf::Document> {
     check_json_budget(json, MAX_JSON_ITEMS, MAX_JSON_VALUES).map_err(|e| IoError::Invalid(format!("not a glTF file: {e}")))?;
     let parsed = solidcraft_kernel::guard("glTF", || {
         let mut root: gltf::json::Root = match gltf::json::deserialize::from_slice(json) {
@@ -379,7 +383,7 @@ fn parse_document(json: &[u8]) -> Result<gltf::Document> {
 
 /// The nodes to import: the default scene's (else the first scene's), else every node that is
 /// no other's child.
-fn scene_roots(doc: &gltf::Document) -> Vec<usize> {
+pub(crate) fn scene_roots(doc: &gltf::Document) -> Vec<usize> {
     if let Some(scene) = doc.default_scene().or_else(|| doc.scenes().next()) {
         return scene.nodes().map(|n| n.index()).collect();
     }
@@ -395,14 +399,26 @@ fn scene_roots(doc: &gltf::Document) -> Vec<usize> {
 }
 
 /// The file's buffers, read when first needed.
-struct Buffers<'a, 'l> {
+pub(crate) struct Buffers<'a, 'l> {
     blob: Option<&'a [u8]>,
     data: HashMap<usize, std::result::Result<Vec<u8>, String>>,
     total: usize,
+    sparse_zero_bytes: usize,
     load: Loader<'l>,
 }
 
-impl Buffers<'_, '_> {
+impl<'a, 'l> Buffers<'a, 'l> {
+    pub(crate) fn new(blob: Option<&'a [u8]>, load: Loader<'l>) -> Self {
+        Self { blob, data: HashMap::new(), total: 0, sparse_zero_bytes: 0, load }
+    }
+
+    /// The bytes of a buffer view.
+    pub(crate) fn view(&mut self, view: &gltf::buffer::View<'_>) -> std::result::Result<&[u8], String> {
+        let end = view.offset().checked_add(view.length()).ok_or("buffer view too large")?;
+        let outside = || format!("buffer view {} runs past its buffer (the file may be truncated)", view.index());
+        self.get(&view.buffer())?.get(view.offset()..end).ok_or_else(outside)
+    }
+
     fn get(&mut self, buffer: &gltf::Buffer<'_>) -> std::result::Result<&[u8], String> {
         let index = buffer.index();
         if let gltf::buffer::Source::Bin = buffer.source() {
@@ -450,21 +466,169 @@ impl Buffers<'_, '_> {
         if buffer.length() > MAX_BUFFER_BYTES.saturating_sub(self.total) {
             return Err(format!("buffers larger than {} MB in all", MAX_BUFFER_BYTES >> 20));
         }
-        let data = if let Some(rest) = uri.strip_prefix("data:") {
-            let (_, payload) = rest.split_once(";base64,").ok_or("an embedded buffer that isn't base64")?;
-            base64(payload).ok_or("an embedded buffer with bad base64")?
-        } else {
-            let path = relative_path(uri)?;
-            let data = (self.load)(&path).map_err(|e| format!("buffer file `{path}`: {e}"))?;
-            if data.len() > MAX_BUFFER_BYTES.saturating_sub(self.total) {
-                return Err(format!("buffers larger than {} MB in all", MAX_BUFFER_BYTES >> 20));
-            }
-            data
-        };
+        let data = self.file(uri)?;
         if data.len() < buffer.length() {
             return Err(format!("buffer `{}` is shorter ({} bytes) than the file says ({})", short(uri), data.len(), buffer.length()));
         }
         Ok(data)
+    }
+
+    /// What a URI of the file holds: the data in it, or a file beside the glTF one.
+    pub(crate) fn file(&mut self, uri: &str) -> std::result::Result<Vec<u8>, String> {
+        if let Some(rest) = uri.strip_prefix("data:") {
+            let (_, payload) = rest.split_once(";base64,").ok_or("an embedded buffer that isn't base64")?;
+            return base64(payload).ok_or_else(|| "an embedded buffer with bad base64".into());
+        }
+        let path = relative_path(uri)?;
+        let data = (self.load)(&path).map_err(|e| format!("buffer file `{path}`: {e}"))?;
+        if data.len() > MAX_BUFFER_BYTES.saturating_sub(self.total) {
+            return Err(format!("buffers larger than {} MB in all", MAX_BUFFER_BYTES >> 20));
+        }
+        Ok(data)
+    }
+
+    /// An accessor's values (`dims` per element) as numbers; normalized integers as fractions.
+    pub(crate) fn accessor(&mut self, acc: &gltf::Accessor<'_>, dims: Dimensions) -> std::result::Result<Vec<f64>, String> {
+        if acc.dimensions() != dims {
+            return Err(format!("accessor {} has {:?} values, not {dims:?}", acc.index(), acc.dimensions()));
+        }
+        let width = dims.multiplicity();
+        let ty = acc.data_type();
+        let size = ty.size();
+        let elem = width * size;
+        let max_count = match dims {
+            Dimensions::Scalar => 3 * MAX_TRIANGLES,
+            _ => MAX_VERTICES,
+        };
+        let count = acc.count();
+        if count > max_count {
+            return Err(format!("accessor {} is malformed", acc.index()));
+        }
+        let total_scalars = count.checked_mul(width).ok_or("accessor too large")?;
+        let normalized = acc.normalized();
+        let sparse = acc.sparse();
+
+        if let Some(sparse) = &sparse {
+            let scount = sparse.count();
+            if scount == 0 || scount > count {
+                return Err(format!("accessor {} sparse count {scount} is out of range (1..={count})", acc.index()));
+            }
+            if sparse.indices().view().stride().is_some() || sparse.values().view().stride().is_some() {
+                return Err(format!("accessor {} sparse bufferView must not set byteStride", acc.index()));
+            }
+        }
+
+        let mut out = Vec::new();
+        if let Some(view) = acc.view() {
+            let stride = view.stride().unwrap_or(elem);
+            if stride < elem {
+                return Err(format!("accessor {} is malformed", acc.index()));
+            }
+            // Every element must lie in the view, and the view in its buffer.
+            let span = if count == 0 { 0 } else { (count - 1).checked_mul(stride).and_then(|s| s.checked_add(elem)).ok_or("accessor too large")? };
+            let end = acc.offset().checked_add(span).ok_or("accessor too large")?;
+            if end > view.length() {
+                return Err(format!("accessor {} runs past its buffer view", acc.index()));
+            }
+            let view_end = view.offset().checked_add(view.length()).ok_or("buffer view too large")?;
+            let data = self.get(&view.buffer())?;
+            if view_end > data.len() || view_end > view.buffer().length() {
+                return Err(format!("buffer view {} runs past its buffer (the file may be truncated)", view.index()));
+            }
+            let base = view.offset().checked_add(acc.offset()).ok_or("accessor too large")?;
+            out.try_reserve_exact(total_scalars).map_err(|_| "not enough memory for accessor")?;
+            for e in 0..count {
+                for c in 0..width {
+                    let at = base + e * stride + c * size;
+                    let b = data.get(at..at + size).ok_or("accessor out of range")?;
+                    out.push(decode_component(ty, normalized, b, acc.index())?);
+                }
+            }
+        } else if sparse.is_some() {
+            if acc.offset() != 0 {
+                return Err(format!("accessor {} sets byteOffset without a bufferView", acc.index()));
+            }
+            let zero_bytes = total_scalars.checked_mul(std::mem::size_of::<f64>()).ok_or("accessor too large")?;
+            if zero_bytes > MAX_SPARSE_ZERO_BYTES.saturating_sub(self.sparse_zero_bytes) || zero_bytes > MAX_BUFFER_BYTES.saturating_sub(self.total) {
+                return Err("sparse zero-initialized accessors exceed the memory limit".into());
+            }
+            self.sparse_zero_bytes = self.sparse_zero_bytes.saturating_add(zero_bytes);
+            self.total = self.total.saturating_add(zero_bytes);
+            out.try_reserve_exact(total_scalars).map_err(|_| "not enough memory for accessor")?;
+            out.resize(total_scalars, 0.0);
+        } else {
+            return Err("an accessor without data".into());
+        }
+
+        if let Some(sparse) = sparse {
+            let scount = sparse.count();
+            let indices = sparse.indices();
+            let values = sparse.values();
+            let idx_view = indices.view();
+            let val_view = values.view();
+            let idx_ty = indices.index_type();
+            let idx_size = match &idx_ty {
+                gltf::accessor::sparse::IndexType::U8 => 1,
+                gltf::accessor::sparse::IndexType::U16 => 2,
+                gltf::accessor::sparse::IndexType::U32 => 4,
+            };
+            let idx_span = scount.checked_mul(idx_size).ok_or("sparse indices too large")?;
+            let idx_end = indices.offset().checked_add(idx_span).ok_or("sparse indices too large")?;
+            if idx_end > idx_view.length() {
+                return Err(format!("accessor {} sparse indices run past their buffer view", acc.index()));
+            }
+            let idx_view_end = idx_view.offset().checked_add(idx_view.length()).ok_or("buffer view too large")?;
+
+            let val_span = scount.checked_mul(elem).ok_or("sparse values too large")?;
+            let val_end = values.offset().checked_add(val_span).ok_or("sparse values too large")?;
+            if val_end > val_view.length() {
+                return Err(format!("accessor {} sparse values run past their buffer view", acc.index()));
+            }
+            let val_view_end = val_view.offset().checked_add(val_view.length()).ok_or("buffer view too large")?;
+
+            self.ensure(&idx_view.buffer())?;
+            self.ensure(&val_view.buffer())?;
+            let idx_buf = self.get_loaded(&idx_view.buffer())?;
+            let val_buf = self.get_loaded(&val_view.buffer())?;
+            if idx_view_end > idx_buf.len() || idx_view_end > idx_view.buffer().length() {
+                return Err(format!("buffer view {} runs past its buffer (the file may be truncated)", idx_view.index()));
+            }
+            if val_view_end > val_buf.len() || val_view_end > val_view.buffer().length() {
+                return Err(format!("buffer view {} runs past its buffer (the file may be truncated)", val_view.index()));
+            }
+
+            let idx_base = idx_view.offset().checked_add(indices.offset()).ok_or("sparse indices too large")?;
+            let val_base = val_view.offset().checked_add(values.offset()).ok_or("sparse values too large")?;
+            let mut prev: Option<usize> = None;
+            for s in 0..scount {
+                let iat = idx_base + s * idx_size;
+                let ib = idx_buf.get(iat..iat + idx_size).ok_or("sparse index out of range")?;
+                let idx = match (&idx_ty, ib) {
+                    (gltf::accessor::sparse::IndexType::U8, &[b0]) => usize::from(b0),
+                    (gltf::accessor::sparse::IndexType::U16, &[b0, b1]) => usize::from(u16::from_le_bytes([b0, b1])),
+                    (gltf::accessor::sparse::IndexType::U32, &[b0, b1, b2, b3]) => usize::try_from(u32::from_le_bytes([b0, b1, b2, b3]))
+                        .map_err(|_| format!("accessor {} sparse index out of range", acc.index()))?,
+                    _ => return Err("sparse index out of range".into()),
+                };
+                if idx >= count {
+                    return Err(format!("accessor {} sparse index {idx} is out of range (0..{count})", acc.index()));
+                }
+                if prev.is_some_and(|p| idx <= p) {
+                    return Err(format!("accessor {} sparse indices must be strictly increasing", acc.index()));
+                }
+                prev = Some(idx);
+                for c in 0..width {
+                    let vat = val_base + s * elem + c * size;
+                    let vb = val_buf.get(vat..vat + size).ok_or("sparse value out of range")?;
+                    let v = decode_component(ty, normalized, vb, acc.index())?;
+                    if let Some(cell) = out.get_mut(idx * width + c) {
+                        *cell = v;
+                    }
+                }
+            }
+        }
+
+        Ok(out)
     }
 }
 
@@ -534,7 +698,7 @@ fn scale(s: f64) -> Mat {
 }
 
 /// A node's transform (in the file's units).
-fn node_matrix(node: &gltf::Node<'_>) -> Mat {
+pub(crate) fn node_matrix(node: &gltf::Node<'_>) -> Mat {
     match node.transform() {
         gltf::scene::Transform::Matrix { matrix } => matrix.map(|c| c.map(f64::from)),
         gltf::scene::Transform::Decomposed { translation: t, rotation: r, scale: s } => {
@@ -600,7 +764,7 @@ fn transform_normal(nm: &cad_geom::affine::Matrix, n: Vec3) -> Option<Vec3> {
     Some(Vec3::new(unit[0], unit[1], unit[2]))
 }
 
-fn triangle_face_normal(positions: &[Vec3], t: [u32; 3]) -> Vec3 {
+pub(crate) fn triangle_face_normal(positions: &[Vec3], t: [u32; 3]) -> Vec3 {
     let (Some(&a), Some(&b), Some(&c)) = (positions.get(t[0] as usize), positions.get(t[1] as usize), positions.get(t[2] as usize)) else {
         return Vec3::Z;
     };
@@ -614,6 +778,56 @@ struct PrimitiveMesh {
     normals: Option<Vec<Vec3>>,
 }
 
+/// A primitive's triangles, by their places among its vertices.
+pub(crate) struct Triangles {
+    pub tris: Vec<[u32; 3]>,
+    /// The triangles left out as they repeat a corner, and the indices after the last whole one.
+    pub degenerate: usize,
+    pub stray_indices: usize,
+}
+
+/// The triangles of a primitive with `n` vertices, of whichever of the three kinds it is.
+pub(crate) fn triangles(buffers: &mut Buffers<'_, '_>, prim: &gltf::Primitive<'_>, n: usize) -> std::result::Result<Triangles, String> {
+    let mode = prim.mode();
+    let indices: Vec<u32> = match prim.indices() {
+        Some(a) => {
+            if !matches!(a.data_type(), DataType::U8 | DataType::U16 | DataType::U32) {
+                return Err("indices that aren't unsigned integers".into());
+            }
+            buffers.accessor(&a, Dimensions::Scalar)?.into_iter().map(|v| v as u32).collect()
+        }
+        None => (0..u32::try_from(n).map_err(|_| "too many vertices")?).collect(),
+    };
+    if let Some(bad) = indices.iter().find(|i| **i as usize >= n) {
+        return Err(format!("index {bad} past its {n} vertices"));
+    }
+    let at = |k: usize| indices.get(k).copied().unwrap_or(0);
+    let (mut tris, mut stray_indices) = (Vec::new(), 0);
+    match mode {
+        Mode::TriangleStrip => {
+            for k in 0..indices.len().saturating_sub(2) {
+                tris.push(if k % 2 == 0 { [at(k), at(k + 1), at(k + 2)] } else { [at(k + 1), at(k), at(k + 2)] });
+            }
+        }
+        Mode::TriangleFan => {
+            for k in 1..indices.len().saturating_sub(1) {
+                tris.push([at(0), at(k), at(k + 1)]);
+            }
+        }
+        _ => {
+            tris.extend(indices.as_chunks::<3>().0.iter().copied());
+            stray_indices = indices.len() % 3;
+        }
+    }
+    // Degenerate triangles (a repeated corner) close nothing. Only the ones a file lists as
+    // TRIANGLES are counted as left out: a strip or fan repeats an index on purpose to stitch
+    // runs together, and those joins are not triangles the file meant.
+    let whole = tris.len();
+    tris.retain(|t| t[0] != t[1] && t[1] != t[2] && t[0] != t[2]);
+    let degenerate = if matches!(mode, Mode::Triangles) { whole - tris.len() } else { 0 };
+    Ok(Triangles { tris, degenerate, stray_indices })
+}
+
 struct MaterialGroup {
     material: Option<usize>,
     positions: Vec<Vec3>,
@@ -621,7 +835,7 @@ struct MaterialGroup {
     corner_normals: Vec<[Vec3; 3]>,
 }
 
-fn clean_name(s: &str) -> String {
+pub(crate) fn clean_name(s: &str) -> String {
     s.trim().chars().filter(|c| !c.is_control()).take(128).collect()
 }
 
@@ -649,7 +863,6 @@ struct Reader<'d, 'a, 'l> {
     key_work: usize,
     vertices: usize,
     triangles: usize,
-    sparse_zero_bytes: usize,
     /// What was left out, and why.
     skipped: Vec<String>,
     /// Primitives that are points or lines, degenerate triangles, and indices after the last
@@ -899,56 +1112,23 @@ impl<'d> Reader<'d, '_, '_> {
             return Ok(None);
         }
         let acc = prim.get(&gltf::Semantic::Positions).ok_or("no positions")?;
-        let raw = self.accessor(&acc, Dimensions::Vec3)?;
+        let raw = self.buffers.accessor(&acc, Dimensions::Vec3)?;
         let positions: Vec<Vec3> = raw.as_chunks::<3>().0.iter().map(|c| Vec3::new(c[0], c[1], c[2])).collect();
         let n = positions.len();
         if n > MAX_VERTICES {
             return Err(format!("more than {MAX_VERTICES} vertices in a primitive"));
         }
         let normals: Option<Vec<Vec3>> = match prim.get(&gltf::Semantic::Normals) {
-            Some(nacc) if nacc.count() == n => {
-                self.accessor(&nacc, Dimensions::Vec3).ok().map(|raw| raw.as_chunks::<3>().0.iter().map(|c| Vec3::new(c[0], c[1], c[2])).collect())
-            }
+            Some(nacc) if nacc.count() == n => self
+                .buffers
+                .accessor(&nacc, Dimensions::Vec3)
+                .ok()
+                .map(|raw| raw.as_chunks::<3>().0.iter().map(|c| Vec3::new(c[0], c[1], c[2])).collect()),
             _ => None,
         };
-        let indices: Vec<u32> = match prim.indices() {
-            Some(a) => {
-                if !matches!(a.data_type(), DataType::U8 | DataType::U16 | DataType::U32) {
-                    return Err("indices that aren't unsigned integers".into());
-                }
-                self.accessor(&a, Dimensions::Scalar)?.into_iter().map(|v| v as u32).collect()
-            }
-            None => (0..u32::try_from(n).map_err(|_| "too many vertices")?).collect(),
-        };
-        if let Some(bad) = indices.iter().find(|i| **i as usize >= n) {
-            return Err(format!("index {bad} past its {n} vertices"));
-        }
-        let at = |k: usize| indices.get(k).copied().unwrap_or(0);
-        let mut tris = Vec::new();
-        match mode {
-            Mode::TriangleStrip => {
-                for k in 0..indices.len().saturating_sub(2) {
-                    tris.push(if k % 2 == 0 { [at(k), at(k + 1), at(k + 2)] } else { [at(k + 1), at(k), at(k + 2)] });
-                }
-            }
-            Mode::TriangleFan => {
-                for k in 1..indices.len().saturating_sub(1) {
-                    tris.push([at(0), at(k), at(k + 1)]);
-                }
-            }
-            _ => {
-                tris.extend(indices.as_chunks::<3>().0.iter().copied());
-                self.stray_indices += indices.len() % 3;
-            }
-        }
-        // Degenerate triangles (a repeated corner) close nothing. Only the ones a file lists as
-        // TRIANGLES are counted as left out: a strip or fan repeats an index on purpose to stitch
-        // runs together, and those joins are not triangles the file meant.
-        let whole = tris.len();
-        tris.retain(|t| t[0] != t[1] && t[1] != t[2] && t[0] != t[2]);
-        if matches!(mode, Mode::Triangles) {
-            self.degenerate += whole - tris.len();
-        }
+        let Triangles { mut tris, degenerate, stray_indices } = triangles(&mut self.buffers, prim, n)?;
+        self.degenerate += degenerate;
+        self.stray_indices += stray_indices;
         if tris.is_empty() {
             return Ok(None);
         }
@@ -975,152 +1155,6 @@ impl<'d> Reader<'d, '_, '_> {
             return Err(format!("more than {MAX_TRIANGLES} triangles or {MAX_VERTICES} vertices in all"));
         }
         Ok(Some(PrimitiveMesh { positions: used, tris, normals: used_normals }))
-    }
-
-    /// An accessor's values (`dims` per element) as numbers; normalized integers as fractions.
-    fn accessor(&mut self, acc: &gltf::Accessor<'_>, dims: Dimensions) -> std::result::Result<Vec<f64>, String> {
-        if acc.dimensions() != dims {
-            return Err(format!("accessor {} has {:?} values, not {dims:?}", acc.index(), acc.dimensions()));
-        }
-        let width = dims.multiplicity();
-        let ty = acc.data_type();
-        let size = ty.size();
-        let elem = width * size;
-        let max_count = match dims {
-            Dimensions::Scalar => 3 * MAX_TRIANGLES,
-            _ => MAX_VERTICES,
-        };
-        let count = acc.count();
-        if count > max_count {
-            return Err(format!("accessor {} is malformed", acc.index()));
-        }
-        let total_scalars = count.checked_mul(width).ok_or("accessor too large")?;
-        let normalized = acc.normalized();
-        let sparse = acc.sparse();
-
-        if let Some(sparse) = &sparse {
-            let scount = sparse.count();
-            if scount == 0 || scount > count {
-                return Err(format!("accessor {} sparse count {scount} is out of range (1..={count})", acc.index()));
-            }
-            if sparse.indices().view().stride().is_some() || sparse.values().view().stride().is_some() {
-                return Err(format!("accessor {} sparse bufferView must not set byteStride", acc.index()));
-            }
-        }
-
-        let mut out = Vec::new();
-        if let Some(view) = acc.view() {
-            let stride = view.stride().unwrap_or(elem);
-            if stride < elem {
-                return Err(format!("accessor {} is malformed", acc.index()));
-            }
-            // Every element must lie in the view, and the view in its buffer.
-            let span = if count == 0 { 0 } else { (count - 1).checked_mul(stride).and_then(|s| s.checked_add(elem)).ok_or("accessor too large")? };
-            let end = acc.offset().checked_add(span).ok_or("accessor too large")?;
-            if end > view.length() {
-                return Err(format!("accessor {} runs past its buffer view", acc.index()));
-            }
-            let view_end = view.offset().checked_add(view.length()).ok_or("buffer view too large")?;
-            let data = self.buffers.get(&view.buffer())?;
-            if view_end > data.len() || view_end > view.buffer().length() {
-                return Err(format!("buffer view {} runs past its buffer (the file may be truncated)", view.index()));
-            }
-            let base = view.offset().checked_add(acc.offset()).ok_or("accessor too large")?;
-            out.try_reserve_exact(total_scalars).map_err(|_| "not enough memory for accessor")?;
-            for e in 0..count {
-                for c in 0..width {
-                    let at = base + e * stride + c * size;
-                    let b = data.get(at..at + size).ok_or("accessor out of range")?;
-                    out.push(decode_component(ty, normalized, b, acc.index())?);
-                }
-            }
-        } else if sparse.is_some() {
-            if acc.offset() != 0 {
-                return Err(format!("accessor {} sets byteOffset without a bufferView", acc.index()));
-            }
-            let zero_bytes = total_scalars.checked_mul(std::mem::size_of::<f64>()).ok_or("accessor too large")?;
-            if zero_bytes > MAX_SPARSE_ZERO_BYTES.saturating_sub(self.sparse_zero_bytes)
-                || zero_bytes > MAX_BUFFER_BYTES.saturating_sub(self.buffers.total)
-            {
-                return Err("sparse zero-initialized accessors exceed the memory limit".into());
-            }
-            self.sparse_zero_bytes = self.sparse_zero_bytes.saturating_add(zero_bytes);
-            self.buffers.total = self.buffers.total.saturating_add(zero_bytes);
-            out.try_reserve_exact(total_scalars).map_err(|_| "not enough memory for accessor")?;
-            out.resize(total_scalars, 0.0);
-        } else {
-            return Err("an accessor without data".into());
-        }
-
-        if let Some(sparse) = sparse {
-            let scount = sparse.count();
-            let indices = sparse.indices();
-            let values = sparse.values();
-            let idx_view = indices.view();
-            let val_view = values.view();
-            let idx_ty = indices.index_type();
-            let idx_size = match &idx_ty {
-                gltf::accessor::sparse::IndexType::U8 => 1,
-                gltf::accessor::sparse::IndexType::U16 => 2,
-                gltf::accessor::sparse::IndexType::U32 => 4,
-            };
-            let idx_span = scount.checked_mul(idx_size).ok_or("sparse indices too large")?;
-            let idx_end = indices.offset().checked_add(idx_span).ok_or("sparse indices too large")?;
-            if idx_end > idx_view.length() {
-                return Err(format!("accessor {} sparse indices run past their buffer view", acc.index()));
-            }
-            let idx_view_end = idx_view.offset().checked_add(idx_view.length()).ok_or("buffer view too large")?;
-
-            let val_span = scount.checked_mul(elem).ok_or("sparse values too large")?;
-            let val_end = values.offset().checked_add(val_span).ok_or("sparse values too large")?;
-            if val_end > val_view.length() {
-                return Err(format!("accessor {} sparse values run past their buffer view", acc.index()));
-            }
-            let val_view_end = val_view.offset().checked_add(val_view.length()).ok_or("buffer view too large")?;
-
-            self.buffers.ensure(&idx_view.buffer())?;
-            self.buffers.ensure(&val_view.buffer())?;
-            let idx_buf = self.buffers.get_loaded(&idx_view.buffer())?;
-            let val_buf = self.buffers.get_loaded(&val_view.buffer())?;
-            if idx_view_end > idx_buf.len() || idx_view_end > idx_view.buffer().length() {
-                return Err(format!("buffer view {} runs past its buffer (the file may be truncated)", idx_view.index()));
-            }
-            if val_view_end > val_buf.len() || val_view_end > val_view.buffer().length() {
-                return Err(format!("buffer view {} runs past its buffer (the file may be truncated)", val_view.index()));
-            }
-
-            let idx_base = idx_view.offset().checked_add(indices.offset()).ok_or("sparse indices too large")?;
-            let val_base = val_view.offset().checked_add(values.offset()).ok_or("sparse values too large")?;
-            let mut prev: Option<usize> = None;
-            for s in 0..scount {
-                let iat = idx_base + s * idx_size;
-                let ib = idx_buf.get(iat..iat + idx_size).ok_or("sparse index out of range")?;
-                let idx = match (&idx_ty, ib) {
-                    (gltf::accessor::sparse::IndexType::U8, &[b0]) => usize::from(b0),
-                    (gltf::accessor::sparse::IndexType::U16, &[b0, b1]) => usize::from(u16::from_le_bytes([b0, b1])),
-                    (gltf::accessor::sparse::IndexType::U32, &[b0, b1, b2, b3]) => usize::try_from(u32::from_le_bytes([b0, b1, b2, b3]))
-                        .map_err(|_| format!("accessor {} sparse index out of range", acc.index()))?,
-                    _ => return Err("sparse index out of range".into()),
-                };
-                if idx >= count {
-                    return Err(format!("accessor {} sparse index {idx} is out of range (0..{count})", acc.index()));
-                }
-                if prev.is_some_and(|p| idx <= p) {
-                    return Err(format!("accessor {} sparse indices must be strictly increasing", acc.index()));
-                }
-                prev = Some(idx);
-                for c in 0..width {
-                    let vat = val_base + s * elem + c * size;
-                    let vb = val_buf.get(vat..vat + size).ok_or("sparse value out of range")?;
-                    let v = decode_component(ty, normalized, vb, acc.index())?;
-                    if let Some(cell) = out.get_mut(idx * width + c) {
-                        *cell = v;
-                    }
-                }
-            }
-        }
-
-        Ok(out)
     }
 }
 

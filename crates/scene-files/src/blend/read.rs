@@ -11,7 +11,7 @@ use solidcraft_color::srgb;
 use super::dna::{Block, File, Numbers, View, text};
 use super::{bad, expanded, nodes};
 use crate::frame::Frame;
-use crate::scene::{file_name, last_part};
+use crate::scene::{Room, file_name, image_extension, last_part};
 use crate::{ColorLayer, Layer, Loader, Mesh, Node, Result, Scene, ShapeKey, Texture, UvLayer, limits};
 
 /// `Object.type` of the kinds this reads.
@@ -37,7 +37,14 @@ pub fn read(bytes: &[u8], load: Loader<'_>) -> Result<Scene> {
         return Err(bad("this is not a Blender file"));
     }
     let file = File::read(&bytes)?;
-    let mut r = Reader { file: &file, scene: Scene::default(), meshes: HashMap::new(), materials: HashMap::new(), images: HashMap::new() };
+    let mut r = Reader {
+        file: &file,
+        scene: Scene::default(),
+        room: Room::default(),
+        meshes: HashMap::new(),
+        materials: HashMap::new(),
+        images: HashMap::new(),
+    };
     let unit = r.objects(&mut *load)?;
     let scene = r.scene.in_frame(&Frame::BLENDER.in_units_of(unit * 1000.0).to_scene())?;
     scene.check()?;
@@ -74,6 +81,8 @@ pub(super) fn id_name(v: View<'_, '_>) -> Result<String> {
 pub(super) struct Reader<'f, 'a> {
     pub file: &'f File<'a>,
     pub scene: Scene,
+    /// What its meshes may still hold: the file can name one stretch of data many times.
+    room: Room,
     meshes: HashMap<u64, Option<usize>>,
     materials: HashMap<u64, usize>,
     images: HashMap<u64, Option<usize>>,
@@ -220,7 +229,8 @@ impl Reader<'_, '_> {
             self.note(format!("\"{name}\" follows a bone or a vertex of its parent: it is placed from the parent itself"));
         }
         let hidden = o.has("restrictflag") && o.field("restrictflag")?.first().is_some_and(|flag| flag & 1 != 0);
-        node.visible = seen.is_some_and(|s| !s.hidden) && !hidden;
+        // Hidden alone: the objects below it are shown all the same.
+        node.drawn = seen.is_some_and(|s| !s.hidden) && !hidden;
         node.layers = seen.map(|s| s.layers.clone()).unwrap_or_default();
         if o.uint("type", 2)? != MESH {
             return Ok(node);
@@ -336,7 +346,7 @@ impl Reader<'_, '_> {
         }
         let mut file = file_name(last_part(&path), &file_name(&name, "Texture"));
         if !file.contains('.') {
-            file.push_str(extension(&bytes));
+            file.push_str(image_extension(&bytes));
         }
         self.scene.textures.push(Texture { name, file, bytes: bytes.into() });
         let place = Some(self.scene.textures.len() - 1);
@@ -388,6 +398,7 @@ impl Reader<'_, '_> {
         if points == 0 || faces == 0 || corners == 0 {
             return Ok(None);
         }
+        self.room.take_shape(points, corners)?;
         let mut mesh = Mesh { name: id_name(v)?, ..Default::default() };
         let layers = attributes(v)?;
         let n = self.file.numbers;
@@ -418,17 +429,9 @@ impl Reader<'_, '_> {
             Some(l) => l.ints(n, corners)?,
             None => each(v, "mloop", "MLoop", corners, |l| Ok(l.uint("v", 4)? as u32))?,
         };
-        mesh.starts.push(0);
         // Where each kept corner and face is in the file.
-        let (mut kept, mut kept_faces) = (Vec::with_capacity(corners), Vec::with_capacity(faces));
-        for (face, &(from, size)) in starts.iter().enumerate() {
-            let to = from.checked_add(size).filter(|to| *to <= corners).ok_or_else(|| bad("a face has corners that are not there"))?;
-            if size >= 3 {
-                kept.extend(from..to);
-                kept_faces.push(face);
-                mesh.starts.push(kept.len() as u32);
-            }
-        }
+        let (kept, kept_faces);
+        (mesh.starts, kept, kept_faces) = kept_faces_of(&starts, corners)?;
         mesh.corners = kept.iter().filter_map(|&c| corner_points.get(c).copied()).collect();
         // Material slots and smoothing.
         let slots: Vec<u32> = match named("material_index") {
@@ -465,6 +468,9 @@ impl Reader<'_, '_> {
             if l.name.starts_with('.') || l.name.is_empty() {
                 continue;
             }
+            if l.holds_values() {
+                self.room.take_layer(corners.max(points))?;
+            }
             if l.domain == Domain::Corner
                 && let Some(all) = l.coords(n, corners)?
             {
@@ -497,28 +503,34 @@ impl Reader<'_, '_> {
             self.note(format!("\"{}\" has shape keys that follow time, which are not read", mesh.name));
             return Ok(());
         }
-        let mut blocks = Vec::new();
-        for (at, k) in own_list(key.nested("block")?, "KeyBlock")? {
-            let bytes = k.data(k.ptr("data")?)?;
-            let count = k.uint("totelem", 4)? as usize;
-            if count != mesh.points.len() || blocks.len() >= 4096 {
+        let blocks = own_list(key.nested("block")?, "KeyBlock")?;
+        for (_, k) in &blocks {
+            if k.uint("totelem", 4)? as usize != mesh.points.len() {
                 return Err(bad("a shape key does not match its mesh"));
             }
-            blocks.push((at, k, reals::<3>(f.numbers, bytes, 12, count)?));
+            self.room.take_key(mesh.points.len())?;
         }
+        let places = |k: &View<'_, '_>| reals::<3>(f.numbers, k.data(k.ptr("data")?)?, 12, mesh.points.len());
         let basis = key.ptr("refkey")?;
-        for (at, k, points) in &blocks {
+        // Most keys follow the first, so its points are kept.
+        let mut followed: Option<(usize, Vec<[f64; 3]>)> = None;
+        for (at, k) in &blocks {
             if *at == basis {
                 continue;
             }
-            let from = blocks.get(k.uint("relative", 2)? as usize).map(|b| &b.2).ok_or_else(|| bad("a shape key follows one that is not there"))?;
-            let offsets = points
+            let relative = k.uint("relative", 2)? as usize;
+            let from = match followed.take().filter(|(at, _)| *at == relative) {
+                Some((_, points)) => points,
+                None => places(&blocks.get(relative).ok_or_else(|| bad("a shape key follows one that is not there"))?.1)?,
+            };
+            let offsets = places(k)?
                 .iter()
-                .zip(from)
+                .zip(&from)
                 .enumerate()
-                .map(|(i, (p, q))| (i as u32, cad_geom::affine::translated_point(*p, q.map(|v| -v))))
+                .map(|(i, (p, q))| (i as u32, affine::translated_point(*p, q.map(|v| -v))))
                 .filter(|(_, d)| *d != [0.0; 3])
                 .collect();
+            followed = Some((relative, from));
             let muted = k.uint("flag", 2)? & 1 != 0;
             let weight = f.numbers.float(k.field("curval")?, 0)?;
             if !k.string("vgroup")?.is_empty() {
@@ -620,6 +632,25 @@ fn three(v: View<'_, '_>, field: &str) -> Result<[f64; 3]> {
     v.floats(field, 3)?.try_into().map_err(|_| bad("a point is cut short"))
 }
 
+/// The faces with three corners or more, of those that have each `size` of a mesh's `corners` from
+/// `from` on: where each starts among the corners kept, then which corners and faces these are.
+pub(super) fn kept_faces_of(faces: &[(usize, usize)], corners: usize) -> Result<(Vec<u32>, Vec<usize>, Vec<usize>)> {
+    let (mut starts, mut kept, mut kept_faces) = (vec![0], Vec::with_capacity(corners), Vec::with_capacity(faces.len()));
+    for (face, &(from, size)) in faces.iter().enumerate() {
+        let to = from.checked_add(size).filter(|to| *to <= corners).ok_or_else(|| bad("a face has corners that are not there"))?;
+        // Each corner is one face's, or a small file could name as many as memory holds.
+        if size > corners.saturating_sub(kept.len()) {
+            return Err(bad("faces share their corners"));
+        }
+        if size >= 3 {
+            kept.extend(from..to);
+            kept_faces.push(face);
+            starts.push(kept.len() as u32);
+        }
+    }
+    Ok((starts, kept, kept_faces))
+}
+
 /// Each structure of an array the mesh points to.
 fn each<T>(v: View<'_, '_>, field: &str, layout: &str, count: usize, read: impl Fn(View<'_, '_>) -> Result<T>) -> Result<Vec<T>> {
     let bytes = v.data(v.ptr(field)?)?;
@@ -680,6 +711,11 @@ struct Layered<'a> {
 }
 
 impl Layered<'_> {
+    /// Whether it is texture coordinates or colours.
+    fn holds_values(&self) -> bool {
+        matches!(self.kind, Kind::Pair | Kind::OldPair | Kind::Color | Kind::ByteColor)
+    }
+
     /// The place and spacing of `count` elements of `size` bytes, after checking that they are there.
     fn stride(&self, size: usize, count: usize) -> Result<usize> {
         let stride = if self.single { 0 } else { size };
@@ -815,19 +851,4 @@ fn array<'f, 'a>(v: View<'f, 'a>, field: &str, layout: &str, count: usize) -> Re
     let bytes = v.data(at)?;
     let size = v.file.structure(layout)?.size;
     (0..count).map(|i| v.view(bytes.get(i * size..).ok_or_else(|| bad("an array is cut short"))?, layout)).collect()
-}
-
-/// The file name extension of an image's bytes.
-fn extension(bytes: &[u8]) -> &'static str {
-    match bytes {
-        [0x89, b'P', b'N', b'G', ..] => ".png",
-        [0xff, 0xd8, ..] => ".jpg",
-        [b'8', b'B', b'P', b'S', ..] => ".psd",
-        [b'#', b'?', ..] => ".hdr",
-        [0x76, 0x2f, 0x31, 0x01, ..] => ".exr",
-        [b'D', b'D', b'S', ..] => ".dds",
-        [b'I', b'I', 42, 0, ..] | [b'M', b'M', 0, 42, ..] => ".tif",
-        [b'B', b'M', ..] => ".bmp",
-        _ => ".png",
-    }
 }

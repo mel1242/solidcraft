@@ -23,7 +23,7 @@ pub mod obj;
 pub mod scene;
 pub mod unity;
 
-pub use scene::{Channel, ColorLayer, Layer, Map, Material, Mesh, Node, Pick, Scene, ShapeKey, Texture, UvLayer};
+pub use scene::{Channel, ColorLayer, Layer, Map, Material, Mesh, Node, Pick, Scene, ShapeKey, Texture, UvLayer, inside};
 
 /// What a file may hold.
 pub mod limits {
@@ -33,6 +33,11 @@ pub mod limits {
     pub const MAX_POINTS: usize = 20_000_000;
     /// Most face corners, over all meshes.
     pub const MAX_CORNERS: usize = 80_000_000;
+    /// Most corners the texture coordinates and colours have a value at, over all meshes and layers.
+    pub const MAX_LAYER_CORNERS: usize = 2 * MAX_CORNERS;
+    /// Most points the shape keys say something of, over all meshes: about what a file of
+    /// [`MAX_BYTES`] holds.
+    pub const MAX_KEY_POINTS: usize = 90_000_000;
     /// Most objects, materials or layers.
     pub const MAX_NODES: usize = 100_000;
     /// Deepest nesting of objects.

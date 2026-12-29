@@ -122,7 +122,7 @@ impl Preset {
         // Neither program hides what is below a hidden object.
         let shown = scene.shown();
         for (node, shown) in scene.nodes.iter_mut().zip(shown) {
-            node.visible = shown;
+            (node.visible, node.drawn) = (true, shown);
         }
         if self.root {
             for node in &mut scene.nodes {
@@ -227,6 +227,6 @@ mod tests {
             assert_eq!(scene, before);
         }
         Options { target: Target::Blender, custom: true }.preset().fit(&mut scene, &mut Vec::new());
-        assert!(!scene.nodes[1].visible);
+        assert!(scene.nodes.iter().all(|n| n.visible && !n.drawn));
     }
 }

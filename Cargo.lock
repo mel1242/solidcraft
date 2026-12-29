@@ -7520,6 +7520,7 @@ name = "solidcraft-scene-files"
 version = "0.77.0"
 dependencies = [
  "cad-geom",
+ "cad-values",
  "flate2",
  "ruzstd",
  "serde_json",

@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 
+use cad_geom::uv_frame::UvFrame;
+
 use super::dna::View;
 use super::read::{Reader, id_name, own_list};
 use crate::{Channel, Loader, Map, Material, Pick, Result};
@@ -222,7 +224,14 @@ fn follow(
                 node.input(&["Color", "Image"])?
             }
             "ShaderNodeInvert" => {
-                invert = !invert;
+                // How much of it is turned over: a part of it is a mix of both, which no map says.
+                let factor = node.input(&["Fac", "Factor"])?;
+                let linked = factor.is_some_and(|(at, _)| tree.links.contains_key(&at));
+                let share = factor.map(|(_, s)| values(s)).transpose()?.and_then(|v| v.first().copied()).unwrap_or(1.0);
+                if linked || (share > 0.0 && share < 1.0) {
+                    r.note(format!("a texture of \"{material}\" is inverted in part, which is not read: it is inverted by half or more, or not"));
+                }
+                invert ^= share >= 0.5;
                 node.input(&["Color"])?
             }
             "NodeReroute" => node.inputs.first().copied(),
@@ -261,12 +270,10 @@ fn coordinates(r: &mut Reader<'_, '_>, tree: &Tree<'_, '_>, input: u64, map: &mu
                 let (place, turn, size) = (vector("Location")?, vector("Rotation")?, vector("Scale")?);
                 let (place, turn, size) = (place.unwrap_or([0.0; 3]), turn.unwrap_or([0.0; 3]), size.unwrap_or([1.0; 3]));
                 // Kind 0 places a point; kind 1 a texture, the other way round.
+                let frame = UvFrame { scale: [size[0], size[1]], turn: turn[2], offset: [place[0], place[1]] };
                 match node.view.uint("custom1", 2)? {
-                    0 => (map.offset, map.scale, map.turn) = ([place[0], place[1]], [size[0], size[1]], turn[2]),
-                    1 if turn[2] == 0.0 && size[0] != 0.0 && size[1] != 0.0 => {
-                        map.scale = [1.0 / size[0], 1.0 / size[1]];
-                        map.offset = [-place[0] / size[0], -place[1] / size[1]];
-                    }
+                    0 => map.place(frame),
+                    1 if let Some(back) = frame.inverse() => map.place(back),
                     _ => r.note(format!("a texture of \"{material}\" is placed in a way that is not read")),
                 }
                 node.input(&["Vector"])?.map_or(0, |(at, _)| at)

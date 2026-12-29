@@ -601,7 +601,7 @@ fn component_key_budget_refuses_incomplete_keys() {
     let mut load = no_files;
     let mut reader = Reader {
         doc: &doc,
-        buffers: Buffers { blob: Some(&f.bin), data: HashMap::new(), total: 0, load: &mut load },
+        buffers: Buffers::new(Some(&f.bin), &mut load),
         meshes: Vec::new(),
         looks: Vec::new(),
         plan: MeshPlan::default(),
@@ -613,7 +613,6 @@ fn component_key_budget_refuses_incomplete_keys() {
         key_work: MAX_KEY_WORK - 3,
         vertices: 0,
         triangles: 0,
-        sparse_zero_bytes: 0,
         skipped: Vec::new(),
         non_triangles: 0,
         degenerate: 0,

@@ -5,8 +5,8 @@
 use std::fmt::Write as _;
 
 use crate::glb::shown_color;
-use crate::scene::{Names, file_name};
-use crate::{Channel, Error, Result, Scene};
+use crate::scene::Names;
+use crate::{Channel, Error, Material, Result, Scene};
 
 /// A file by its name, to write beside the others.
 pub type NamedFile = (String, Vec<u8>);
@@ -27,7 +27,11 @@ pub fn write(scene: &Scene, stem: &str) -> Result<(Vec<NamedFile>, Vec<String>)>
     // A name ends at a space in this format.
     let word = |name: &str| name.split_whitespace().collect::<Vec<_>>().join("_");
     let mut names = Names::default();
-    let materials: Vec<String> = scene.materials.iter().map(|m| names.unique(&word(&m.name), "Material")).collect();
+    let mut materials: Vec<(String, &Material)> = scene.materials.iter().map(|m| (names.unique(&word(&m.name), "Material"), m)).collect();
+    // A face with no material would get the one before it.
+    let default = Material::new("Default");
+    let default_name = names.unique(&default.name, "Default");
+    let mut plain = false;
     let mut names = Names::default();
     let (mut points, mut coords, mut normals) = (0usize, 0usize, 0usize);
     let mut written = 0;
@@ -53,8 +57,10 @@ pub fn write(scene: &Scene, stem: &str) -> Result<(Vec<NamedFile>, Vec<String>)>
             let slot = mesh.slot(f);
             if current != Some(slot) {
                 current = Some(slot);
-                if let Some(name) = node.slots.get(slot as usize).copied().flatten().and_then(|m| materials.get(m)) {
-                    let _ = writeln!(obj, "usemtl {name}");
+                let own = node.slots.get(slot as usize).copied().flatten().and_then(|m| materials.get(m));
+                plain |= has_materials && own.is_none();
+                if has_materials {
+                    let _ = writeln!(obj, "usemtl {}", own.map_or(&default_name, |(name, _)| name));
                 }
             }
             obj.push('f');
@@ -80,13 +86,15 @@ pub fn write(scene: &Scene, stem: &str) -> Result<(Vec<NamedFile>, Vec<String>)>
     }
     let mut out = vec![(format!("{stem}.obj"), obj.into_bytes())];
     if has_materials {
+        if plain {
+            materials.push((default_name, &default));
+        }
         let mut images = Names::default();
-        let files: Vec<Option<String>> = scene
-            .textures
-            .iter()
-            .map(|t| (!t.bytes.is_empty()).then(|| images.unique(&word(&file_name(&t.file, "Texture.png")), "Texture.png")))
-            .collect();
-        out.push((library, materials_of(scene, &materials, &files).into_bytes()));
+        for own in [".obj", ".mtl"] {
+            images.with_end(stem, own);
+        }
+        let files: Vec<Option<String>> = scene.textures.iter().map(|t| (!t.bytes.is_empty()).then(|| images.image(&word(&t.file)))).collect();
+        out.push((library, materials_of(&materials, &files).into_bytes()));
         out.extend(scene.textures.iter().zip(files).filter_map(|(t, file)| Some((file?, t.bytes.to_vec()))));
     }
     Ok((out, notes))
@@ -97,9 +105,9 @@ fn affected(scene: &Scene) -> bool {
     scene.meshes.iter().any(|m| !m.keys.is_empty())
 }
 
-fn materials_of(scene: &Scene, names: &[String], files: &[Option<String>]) -> String {
+fn materials_of(materials: &[(String, &Material)], files: &[Option<String>]) -> String {
     let mut out = String::from("# SolidCraft\n");
-    for (m, name) in scene.materials.iter().zip(names) {
+    for (name, m) in materials {
         let line = |out: &mut String, key: &str, [r, g, b]: [f64; 3]| {
             let _ = writeln!(out, "{key} {r:.6} {g:.6} {b:.6}");
         };
@@ -156,5 +164,22 @@ mod tests {
         }
         let library = String::from_utf8(files[1].1.clone()).unwrap();
         assert!(library.contains("map_Kd -o 0.25 0.5 0 -s 2 4 1 Checker.png") && library.contains("d 0.5000"));
+    }
+
+    /// Faces of no material after ones that have one, and images called as the model's own files.
+    #[test]
+    fn a_face_without_a_material_and_an_image_get_names_of_their_own() {
+        let mut scene = sample();
+        scene.nodes[0].slots = vec![Some(0), None];
+        scene.textures[0].file = "part.mtl".into();
+        scene.textures[1].file = "Part.OBJ".into();
+        let (files, _) = write(&scene, "part").unwrap();
+        assert_eq!(files.iter().map(|f| f.0.as_str()).collect::<Vec<_>>(), ["part.obj", "part.mtl", "part.001.mtl", "Part.001.OBJ"]);
+        let [text, library] = [0, 1].map(|i| String::from_utf8(files[i].1.clone()).unwrap());
+        let used: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("usemtl ")).collect();
+        assert_eq!(used, ["Red", "Default", "Red", "Default", "Red", "Default", "Glow"]);
+        assert_eq!(library.matches("newmtl Default").count(), 1);
+        assert!(library.contains("map_Kd -o 0.25 0.5 0 -s 2 4 1 part.001.mtl"));
+        assert!(!String::from_utf8(write(&sample(), "part").unwrap().0[1].1.clone()).unwrap().contains("Default"));
     }
 }
