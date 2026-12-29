@@ -128,6 +128,9 @@ keys already uses, it leaves that key out and says so under the drop-down. Expor
 and read the chosen profile with your keys. Choosing a mouse preset in Preferences › Navigation
 doesn't change the keyboard profile.
 
+The **Unity** profile and mouse preset follow the Unity 2022.3 and 6000.0 manuals, whose defaults
+for these keys and drags are the same.
+
 SolidCraft's own keys already match Fusion's for most tools (E, H, Q, F, M, V, S, A, J, L, R, C,
 T, O, I, P, X and D). Each profile adds:
 
@@ -171,6 +174,12 @@ T, O, I, P, X and D). Each profile adds:
 | Onshape | Shift+O, Shift+U, Shift+J, Shift+M, Shift+L, Shift+Q | Concentric, Curvature, Fix/Unfix, MidPoint, Perpendicular, Symmetry (in a sketch) | |
 | Onshape | Shift+F | Fillet (in a sketch) | |
 | SolidWorks | F | Fit | Fillet loses F |
+| Unity | F | Fit | Unity's F frames the selection; SolidCraft fits as End does; Fillet loses F |
+| Unity | Q | Pan Mode | Unity's View tool; Press Pull loses Q |
+| Unity | W | Move/Copy | also turns the bodies, as Unity's E does: Extrude keeps E |
+| Unity | R | Scale | in a sketch, R still draws a rectangle |
+| Unity | H, Shift+H | Show/Hide Selection, Isolate | Hole loses H |
+| Unity | Ctrl+K | Search Commands | S still searches too |
 
 Ctrl+1 to Ctrl+7 and Ctrl+8 already match SolidWorks' standard views and Normal To in every
 profile but Blender. A number typed into a size box while drawing stays a number. Inventor's command aliases of two or more letters (such as CH for Chamfer) aren't

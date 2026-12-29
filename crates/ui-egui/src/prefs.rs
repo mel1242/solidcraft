@@ -13771,6 +13771,30 @@ mod tests {
         assert!(!app.preferences.trackpad_pans(), "two-finger scrolling zooms in Gesture navigation");
     }
 
+    /// The bindings of the Unity 2022.3 and 6000.0 manuals' Scene view navigation page.
+    #[test]
+    fn unity_preset_orbits_zooms_and_pans_as_the_scene_view_does() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        // A preset that leaves the right button to its menu does not carry over.
+        app.preferences.navigation.choose_preset(nav_preset("solidworks"));
+        app.preferences.navigation.choose_preset(nav_preset("unity"));
+        let ctrl_alt = Modifiers::CTRL | Modifiers::ALT;
+        for (button, mods, mode) in [
+            (NavButton::Left, Modifiers::NONE, None),
+            (NavButton::Left, Modifiers::CTRL, None),
+            (NavButton::Left, Modifiers::ALT, Some(NavMode::Orbit)),
+            (NavButton::Left, ctrl_alt, Some(NavMode::Pan)),
+            (NavButton::Left, Modifiers::COMMAND | Modifiers::ALT, Some(NavMode::Pan)),
+            (NavButton::Right, Modifiers::ALT, Some(NavMode::Zoom)),
+            (NavButton::Right, Modifiers::NONE, Some(NavMode::Orbit)),
+            (NavButton::Middle, Modifiers::NONE, Some(NavMode::Pan)),
+            (NavButton::Middle, Modifiers::ALT, Some(NavMode::Pan)),
+        ] {
+            assert_eq!(nav_mode(&app, button, mods), mode, "{button:?} {mods:?}");
+        }
+        assert!(app.preferences.navigation.right_drag_orbits);
+    }
+
     #[test]
     fn navigation_builtin_mappings_paint_the_shared_headerless_card_and_keycaps() {
         for theme in ["light", "dark"] {

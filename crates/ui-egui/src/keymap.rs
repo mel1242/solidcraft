@@ -3327,6 +3327,31 @@ mod tests {
     }
 
     #[test]
+    fn unity_keys_take_the_scene_view_tools_and_leave_the_rest() {
+        let mut a = app();
+        a.preferences.keyboard_profile = "unity".into();
+        for (key, id) in [
+            ("Q", "view.pan_mode"),
+            ("W", "solid.move"),
+            ("R", "solid.scale"),
+            ("F", "view.fit"),
+            ("H", "ui.toggle_visibility"),
+            ("Shift+H", "browser.isolate"),
+            ("Ctrl+K", "ui.palette"),
+        ] {
+            // `commands_for`: Move, Scale and Isolate are disabled in an empty design.
+            assert!(commands_for(&a, key).contains(&id), "{key}: {:?}", commands_for(&a, key));
+        }
+        assert_eq!(command_for(&a, "E"), Some("solid.extrude"), "Unity's Rotate has no command of its own");
+        for (id, key) in [("solid.fillet", "F"), ("solid.hole", "H"), ("solid.press_pull", "Q")] {
+            assert!(!keys(&a, id).contains(&key.to_string()), "{id} gave {key} up");
+        }
+        assert!(crate::keyboard_profiles::chosen(&a).unwrap().left_out(&a).is_empty(), "no Unity key is one SolidCraft keeps");
+        a.run("sketch.create", json!({"plane":"XY","name":"S"})).unwrap();
+        assert_eq!(command_for(&a, "R"), Some("sketch.rectangle.two_point"), "R still draws in a sketch");
+    }
+
+    #[test]
     fn older_preferences_and_unknown_profiles_keep_solidcrafts_keys() {
         let older: crate::prefs::Prefs = serde_json::from_value(json!({"nav": "nx", "sketch_keys_only": true})).unwrap();
         assert_eq!(older.keyboard_profile, "solidcraft", "a saved NX mouse preset applies no keys");
@@ -3456,7 +3481,7 @@ mod tests {
         h.frames(2);
         let nx = crate::scenario::handle_at("prefs:keyboard_profile:nx").expect("NX is offered");
         assert!(nx.y > picker.y, "the list opens below the drop-down");
-        for id in ["solidcraft", "fusion", "inventor", "onshape", "solidworks"] {
+        for id in ["solidcraft", "fusion", "inventor", "onshape", "solidworks", "unity"] {
             assert!(crate::scenario::handle_at(&format!("prefs:keyboard_profile:{id}")).is_some(), "{id} is offered");
         }
         h.step(&json!({"click": {"handle": "prefs:keyboard_profile:nx"}})).unwrap();

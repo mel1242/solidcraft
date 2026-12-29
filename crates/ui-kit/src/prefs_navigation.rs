@@ -184,6 +184,7 @@ impl NavKeys {
     const ALT: NavKeys = NavKeys { shift: false, ctrl: false, alt: true };
     const SHIFT_ALT: NavKeys = NavKeys { shift: true, ctrl: false, alt: true };
     const SHIFT_CTRL: NavKeys = NavKeys { shift: true, ctrl: true, alt: false };
+    const CTRL_ALT: NavKeys = NavKeys { shift: false, ctrl: true, alt: true };
 
     /// All of these keys are held (Ctrl is Cmd on macOS).
     pub fn held(self, m: Modifiers) -> bool {
@@ -491,6 +492,32 @@ pub const NAV_PRESETS: &[NavPreset] = &[
         // Ctrl+left orbit is the drag from empty space every preset has: as a binding it would
         // also take a Ctrl+click on geometry, which adds to the selection.
         bindings: &[bind(Left, NavKeys::SHIFT_ALT, Zoom), bind(Left, NavKeys::ALT, Pan)],
+        chords: &[],
+        chord_release: None,
+        middle_click_centres: false,
+    },
+    // Unity's Scene view, the same in the 2022.3 and 6000.0 manuals: Alt+left orbits, Alt+right
+    // zooms, middle pans, and Alt+Ctrl (macOS: Option+Command)+left pans without a middle button.
+    // A right drag looks around in Unity's perspective view and orbits in its orthographic one;
+    // here it orbits in both. No Unity code or assets are used.
+    // https://docs.unity3d.com/2022.3/Documentation/Manual/SceneViewNavigation.html
+    // https://docs.unity3d.com/6000.0/Documentation/Manual/SceneViewNavigation.html
+    NavPreset {
+        id: "unity",
+        label_id: "nav.preset.unity",
+        help: "Alt+left drag orbits, Alt+right zooms, middle drag or Ctrl+Alt+left pans; right drag also orbits",
+        reverse_zoom: false,
+        reverse_drag_zoom: false,
+        middle_double_click: None,
+        // Restore orbit even when the previous mapping left the right button to its menu.
+        right_drag_orbits: Some(true),
+        bindings: &[
+            bind(Left, NavKeys::CTRL_ALT, Pan),
+            bind(Left, NavKeys::ALT, Orbit),
+            bind(Right, NavKeys::ALT, Zoom),
+            bind(Middle, NavKeys::NONE, Pan),
+            bind(Right, NavKeys::NONE, Orbit),
+        ],
         chords: &[],
         chord_release: None,
         middle_click_centres: false,

@@ -1,0 +1,13 @@
+{
+  "label": "Unity",
+  "provenance": "Written for SolidCraft. The keys are the Unity Editor defaults in the public Unity 2022.3 and 6000.0 manuals (Scene view navigation, Position GameObjects, Scene visibility, Search).",
+  "keys": {
+    "browser.isolate": "Shift+H",
+    "solid.move": "W",
+    "solid.scale": "R",
+    "ui.palette": "Ctrl+K",
+    "ui.toggle_visibility": "H",
+    "view.fit": "F",
+    "view.pan_mode": "Q"
+  }
+}
