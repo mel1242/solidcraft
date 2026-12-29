@@ -48,6 +48,8 @@ pgp = { workspace = true }
 # The clock a signing key's expiry is read against (src/design/provenance.rs); `std`'s panics in the browser.
 web-time = { workspace = true }
 solidcraft-profile = { workspace = true }
+# FBX, Blender and Unity files (src/scene_files.rs, src/blend.rs)
+solidcraft-scene-files = { workspace = true }
 solidcraft-sketch = { workspace = true }
 thiserror = { workspace = true }
 log = { workspace = true }
@@ -74,10 +76,10 @@ cavalier_contours = { workspace = true, default-features = false }
 # Names SolidCraft makes for library files hide no format characters (src/vfs.rs, `invisible`);
 # already in the tree through stringprep.
 unicode-properties = { workspace = true, default-features = false, features = ["general-category"] }
-# Sheet PDFs (src/paper/pdf.rs); flate2 also reads gzip-framed Blender documents (src/blend).
+# Sheet PDFs (src/paper/pdf.rs).
 pdf-writer = { workspace = true }
 flate2 = { workspace = true }
-# The zstd frames in KiCad boards and Blender files.
+# The zstd frames in KiCad boards.
 ruzstd = { workspace = true }
 # Exported mesh file names in NFC, so one name in two Unicode forms is one file (src/urdf.rs);
 # MIT OR Apache-2.0.

@@ -1,11 +1,16 @@
 //! Bounded, endian-aware SDNA inspection. Fields include the explicit padding
 //! recorded by DNA, so their offsets are sums of the file's own type lengths.
-use super::{Result, bad};
+use super::bad;
+use crate::Result;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+/// Most blocks in one file: a character with its materials has tens of thousands.
+const MAX_BLOCKS: usize = 2_000_000;
+
+/// How the file writes its numbers.
 #[derive(Clone, Copy)]
-pub(super) struct Numbers {
+pub struct Numbers {
     pub little: bool,
     pub pointer: usize,
 }
@@ -33,17 +38,20 @@ impl Numbers {
     }
 }
 
-pub(super) struct Field {
+/// One field of a structure.
+pub struct Field {
     pub ty: Arc<str>,
     pub offset: usize,
     pub size: usize,
 }
-pub(super) struct Structure {
+/// A structure's layout, as the file has it.
+pub struct Structure {
     pub name: String,
     pub size: usize,
     pub fields: BTreeMap<String, Field>,
 }
-pub(super) struct Block<'a> {
+/// One block: an array of `count` structures, or raw data.
+pub struct Block<'a> {
     pub code: String,
     pub sdna: usize,
     pub count: usize,
@@ -51,8 +59,11 @@ pub(super) struct Block<'a> {
     pub bytes: &'a [u8],
     owner: usize,
 }
-pub(super) struct File<'a> {
+/// A file's blocks and layouts.
+pub struct File<'a> {
     pub numbers: Numbers,
+    /// The Blender version that wrote the file: 306 for 3.6, 502 for 5.2.
+    pub version: u32,
     pub blocks: Vec<Block<'a>>,
     pub structs: Vec<Structure>,
     addresses: BTreeMap<u64, usize>,
@@ -160,6 +171,8 @@ impl<'a> File<'a> {
             return Err(bad("missing file header"));
         }
         let modern = bytes.get(7..9) == Some(b"17");
+        let digits = bytes.get(if modern { 13..17 } else { 9..12 }).unwrap_or_default();
+        let version = digits.iter().fold(0, |v, d| v * 10 + u32::from(d.wrapping_sub(b'0')));
         let (mut at, numbers) = if modern {
             if bytes.get(7..17) != Some(b"17-01v0502")
                 && !bytes.get(7..17).is_some_and(|h| h.starts_with(b"17-01v") && h[6..].iter().all(u8::is_ascii_digit))
@@ -190,7 +203,7 @@ impl<'a> File<'a> {
         let mut owner = 0;
         let mut ended = false;
         while at < bytes.len() {
-            if blocks.len() >= 200_000 {
+            if blocks.len() >= MAX_BLOCKS {
                 return Err(bad("too many data blocks"));
             }
             let h = bytes.get(at..at.checked_add(head).ok_or_else(|| bad("header overflow"))?).ok_or_else(|| bad("truncated block header"))?;
@@ -237,7 +250,7 @@ impl<'a> File<'a> {
         let dna = blocks.iter().find(|b| b.code == "DNA1").ok_or_else(|| bad("missing DNA"))?;
         let structs = structures(dna.bytes, numbers)?;
         let types = structs.iter().enumerate().map(|(i, s)| (s.name.clone(), i)).collect();
-        Ok(Self { numbers, blocks, structs, addresses, local_addresses, types })
+        Ok(Self { numbers, version, blocks, structs, addresses, local_addresses, types })
     }
     pub fn structure(&self, name: &str) -> Result<&Structure> {
         self.types.get(name).and_then(|&i| self.structs.get(i)).ok_or_else(|| bad(format!("missing {name} layout")))
@@ -257,8 +270,9 @@ impl<'a> File<'a> {
     }
 }
 
+/// One structure's bytes with its layout.
 #[derive(Clone, Copy)]
-pub(super) struct View<'f, 'a> {
+pub struct View<'f, 'a> {
     pub file: &'f File<'a>,
     pub bytes: &'a [u8],
     pub structure: &'f Structure,
@@ -303,7 +317,7 @@ impl<'f, 'a> View<'f, 'a> {
         (0..count).map(|i| self.file.numbers.float(bytes, i * 4)).collect()
     }
 }
-pub(super) fn text(bytes: &[u8]) -> Result<String> {
+pub fn text(bytes: &[u8]) -> Result<String> {
     let end = bytes.iter().take(4097).position(|&v| v == 0).ok_or_else(|| bad("unterminated text"))?;
     Ok(String::from_utf8_lossy(&bytes[..end]).into_owned())
 }

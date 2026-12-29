@@ -111,7 +111,7 @@ fn deform_address(mesh: View<'_, '_>) -> Result<u64> {
         if count != 0 {
             for layer in legacy_array(vdata, "layers", "CustomDataLayer", count)? {
                 if layer.uint("type", 4)? == 2 {
-                    return layer.ptr("data");
+                    return Ok(layer.ptr("data")?);
                 }
             }
         }

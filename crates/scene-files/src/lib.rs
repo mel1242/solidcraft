@@ -1,0 +1,63 @@
+//! Scene files other 3D programs work in, read into and written from one plain [`Scene`]:
+//! meshes, shape keys, materials, textures, nodes and layers.
+//!
+//! | Format | Read | Written |
+//! |---|---|---|
+//! | FBX (`.fbx`, 7.x, binary and text) | yes | binary 7.4 |
+//! | Blender (`.blend`) | 2.80 and later | yes |
+//! | Unity package (`.unitypackage`), project folder, scene and prefab | yes | yes |
+//! | glTF binary (`.glb`) | by solidcraft-io | yes |
+//! | OBJ with its material library | by solidcraft-io | yes |
+//!
+//! Every reader works from public descriptions of its format and from what the files themselves
+//! say of their layout; no other program's code is used. Files are untrusted: sizes, counts and
+//! nesting are capped ([`limits`]) and anything wrong is an error or a note, never a panic.
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+#![forbid(unsafe_code)]
+
+pub mod blend;
+pub mod fbx;
+pub mod glb;
+pub mod obj;
+pub mod scene;
+pub mod unity;
+
+pub use scene::{Channel, ColorLayer, Layer, Map, Material, Mesh, Node, Pick, Scene, ShapeKey, Texture, UvLayer};
+
+/// What a file may hold.
+pub mod limits {
+    /// Most bytes a compressed file or part expands to.
+    pub const MAX_BYTES: usize = 1 << 30;
+    /// Most points, over all meshes.
+    pub const MAX_POINTS: usize = 20_000_000;
+    /// Most face corners, over all meshes.
+    pub const MAX_CORNERS: usize = 80_000_000;
+    /// Most objects, materials or layers.
+    pub const MAX_NODES: usize = 100_000;
+    /// Deepest nesting of objects.
+    pub const MAX_DEPTH: usize = 512;
+}
+
+/// Why a file can't be read or written, in words for its user.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("{0}")]
+    Invalid(String),
+    #[error("{0}")]
+    Limit(String),
+    #[error("not supported yet: {0}")]
+    Unsupported(String),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Cuts a polygon into triangles that turn the way it does, as places among its corners; `None`
+/// when a fan about its first corner is right.
+pub type Split<'a> = &'a dyn Fn(&[[f64; 3]]) -> Option<Vec<[usize; 3]>>;
+
+/// Reads a file beside the one being read that it names, by a path relative to it. The caller
+/// keeps this within the folders and the size it allows.
+pub type Loader<'a> = &'a mut dyn FnMut(&str) -> std::result::Result<Vec<u8>, String>;
+
+#[cfg(test)]
+mod tests;

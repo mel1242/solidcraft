@@ -116,7 +116,7 @@ fn legacy_array_at<'f, 'a>(mesh: View<'f, 'a>, address: u64, layout: &str, n: us
     (0..n)
         .map(|i| {
             let start = i.checked_mul(stride).ok_or_else(|| bad("mesh array offset overflow"))?;
-            mesh.view(bytes.get(start..).ok_or_else(|| bad("truncated mesh array"))?, layout)
+            Ok(mesh.view(bytes.get(start..).ok_or_else(|| bad("truncated mesh array"))?, layout)?)
         })
         .collect()
 }
