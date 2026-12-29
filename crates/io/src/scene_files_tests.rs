@@ -173,6 +173,25 @@ fn a_scene_comes_back_from_a_glb() {
     assert_eq!(slots(&got), slots(&want));
 }
 
+/// Blender names no data for a shape key that leaves a part of a mesh as it is: such numbers are 0.
+#[test]
+fn a_glb_whose_shape_key_moves_one_part_only_opens() {
+    let bytes = write(&scene(), SceneFormat::Glb, "store", &WriteOptions::default()).unwrap().0.remove(0).1;
+    let size = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    let mut doc: serde_json::Value = serde_json::from_slice(&bytes[20..20 + size]).unwrap();
+    let part = &doc["meshes"][0]["primitives"][0];
+    let (target, positions) = [&part["targets"][0]["POSITION"], &part["attributes"]["POSITION"]].map(|i| i.as_u64().unwrap() as usize).into();
+    doc["accessors"][target].as_object_mut().unwrap().remove("sparse");
+    let file = |doc: &serde_json::Value| crate::gltf_in::glb_container(doc.to_string().as_bytes(), &bytes[28 + size..]);
+    let read_as = |bytes: &[u8]| read(bytes, "store.glb", None, &mut nothing);
+    let scene = read_as(&file(&doc)).unwrap();
+    // The other part still moves its four corners.
+    assert_eq!((scene.meshes[0].keys[0].name.as_str(), scene.meshes[0].keys[0].offsets.len()), ("Raise", 4));
+    assert!(crate::formats::read_mesh(&file(&doc), "store.glb", &crate::formats::ReadOptions::default(), &mut nothing).is_ok());
+    doc["accessors"][positions].as_object_mut().unwrap().remove("bufferView");
+    assert!(read_as(&file(&doc)).is_err(), "where the part is can't be left out");
+}
+
 /// Files cut short and changed, and ones that name what is not there, are refused or read whole.
 #[test]
 fn hostile_glb_scenes_never_panic() {

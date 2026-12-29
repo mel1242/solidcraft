@@ -330,6 +330,34 @@ fn check_json_budget(json: &[u8], max_items: usize, mut max_values: usize) -> st
     serde_json::from_slice::<de::IgnoredAny>(json).map(|_| ())
 }
 
+/// Leaves out what a morph target moves by nothing. An accessor that names no data holds zeros by the
+/// specification, and Blender writes one for each part of a mesh a shape key does not move, but the
+/// `gltf` crate refuses a file with one.
+fn drop_still_targets(root: &mut gltf::json::Root) {
+    let mut still: Vec<bool> = root.accessors.iter().map(|a| a.buffer_view.is_none() && a.sparse.is_none()).collect();
+    if root.buffer_views.is_empty() || !still.contains(&true) {
+        return;
+    }
+    // One that is read as anything else is refused as before.
+    for primitive in root.meshes.iter().flat_map(|m| &m.primitives) {
+        for index in primitive.attributes.values().chain(&primitive.indices) {
+            if let Some(still) = still.get_mut(index.value()) {
+                *still = false;
+            }
+        }
+    }
+    let is_still = |index: &gltf::json::Index<gltf::json::Accessor>| still.get(index.value()) == Some(&true);
+    for target in root.meshes.iter_mut().flat_map(|m| &mut m.primitives).flat_map(|p| p.targets.iter_mut().flatten()) {
+        for moved in [&mut target.positions, &mut target.normals, &mut target.tangents] {
+            *moved = moved.filter(|index| !is_still(index));
+        }
+    }
+    // Nothing reads them now, and with some data they pass the crate's check.
+    for (accessor, _) in root.accessors.iter_mut().zip(&still).filter(|(_, still)| **still) {
+        accessor.buffer_view = Some(gltf::json::Index::new(0));
+    }
+}
+
 /// The checked glTF document.
 pub(crate) fn parse_document(json: &[u8]) -> Result<gltf::Document> {
     check_json_budget(json, MAX_JSON_ITEMS, MAX_JSON_VALUES).map_err(|e| IoError::Invalid(format!("not a glTF file: {e}")))?;
@@ -355,6 +383,7 @@ pub(crate) fn parse_document(json: &[u8]) -> Result<gltf::Document> {
             };
             return Ok(Err(format!("the file needs glTF extensions that aren't supported: {}{hint}", geometry.join(", "))));
         }
+        drop_still_targets(&mut root);
         // The ones left only change looks (or are the quantized attributes read below).
         root.extensions_required.clear();
         // gltf-json's primitive check reads the POSITION accessor without a bounds check, so one
