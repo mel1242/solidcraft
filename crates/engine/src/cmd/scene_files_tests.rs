@@ -235,7 +235,7 @@ fn a_conversion_keeps_shape_keys_images_and_materials() {
     s.execute("solid.box", &json!({"width": 5, "length": 5, "height": 5})).unwrap();
     let (revision, before) = (s.revision, measured(&mut s));
     let mut from = source.clone();
-    for output in ["a.blend", "b.unitypackage", "project", "c.zip", "d.fbx"] {
+    for output in ["a.blend", "b.unitypackage", "project", "c.zip", "g.glb", "d.fbx"] {
         let to = dir.file(output);
         let mut params = json!({"input": from, "output": to});
         if matches!(output, "project" | "c.zip") {
@@ -274,11 +274,51 @@ fn a_conversion_reaches_the_formats_a_printer_takes_and_starts_from_any_file() {
             assert!(close(built, volume), "{output} at {weight}: {built}");
         }
     }
-    for output in ["back.fbx", "back.unitypackage"] {
+    for output in ["back.fbx", "back.unitypackage", "back.3mf"] {
         let to = dir.file(output);
         let reply = s.execute("file.convert", &json!({"input": dir.file("cube.stl"), "output": to})).unwrap();
-        assert_eq!(reply["meshes"], json!(1));
+        // The component the file is, and the body in it.
+        assert_eq!((&reply["meshes"], &reply["objects"]), (&json!(1), &json!(2)), "{output}: {reply}");
+        assert_eq!(reply["bytes"].as_u64().unwrap(), std::fs::metadata(&to).unwrap().len());
         assert!(close(measured(&mut opened(&to)).1, 2000.0), "{output}");
+    }
+    // The shape keys of a GLB are set as any other file's.
+    let glb = dir.file("cube.glb");
+    s.execute("file.convert", &json!({"input": source, "output": glb})).unwrap();
+    let params = json!({"input": glb, "output": dir.file("tall.stl"), "shape_keys": {"Tall": 1}});
+    assert_eq!(s.execute("file.convert", &params).unwrap()["shape_keys"], json!(1));
+    assert!(close(measured(&mut opened(&dir.file("tall.stl"))).1, 2000.0));
+}
+
+/// A robot's meshes go beside its file: none of them replaces one that is there unless asked to,
+/// and the reply names and counts them all.
+#[test]
+fn a_conversion_to_several_files_replaces_none_unasked() {
+    let dir = Folder::new("several");
+    let source = dir.file("cube.fbx");
+    std::fs::write(&source, fbx::write(&cube(), &fbx::Options::default()).unwrap().0).unwrap();
+    let mut s = Session::default();
+    for (folder, output, format) in [("urdf", "robot.urdf", "urdf"), ("mjcf", "robot.xml", "mjcf"), ("sdf", "robot", "sdf")] {
+        std::fs::create_dir_all(dir.0.join(folder)).unwrap();
+        let to = dir.file(&format!("{folder}/{output}"));
+        let mut params = json!({"input": source, "output": to, "format": format});
+        let reply = s.execute("file.convert", &params).unwrap();
+        let files: Vec<PathBuf> = reply["files"].as_array().unwrap().iter().filter_map(Value::as_str).map(PathBuf::from).collect();
+        let on_disk = walk(&dir.0.join(folder));
+        assert!(files.len() > 1 && files.len() == on_disk.len() && files.iter().all(|f| on_disk.contains(f)), "{format}: {files:?}");
+        assert!(format == "sdf" || files[0] == Path::new(&to), "{format}: {files:?}");
+        let bytes: u64 = files.iter().map(|f| std::fs::metadata(f).unwrap().len()).sum();
+        assert_eq!(reply["bytes"], json!(bytes), "{format}");
+        // Only a mesh is left, and it is someone's.
+        let mesh = files.iter().find(|f| f.extension().is_some_and(|e| e == "stl")).unwrap();
+        files.iter().filter(|f| *f != mesh).for_each(|f| std::fs::remove_file(f).unwrap());
+        std::fs::write(mesh, b"mine").unwrap();
+        let error = s.execute("file.convert", &params).unwrap_err().to_string();
+        assert!(error.contains("already there") && error.contains(&*mesh.to_string_lossy()), "{format}: {error}");
+        assert_eq!((walk(&dir.0.join(folder)), std::fs::read(mesh).unwrap()), (vec![mesh.clone()], b"mine".to_vec()));
+        params["overwrite"] = json!(true);
+        s.execute("file.convert", &params).unwrap();
+        assert_ne!(std::fs::read(mesh).unwrap(), b"mine");
     }
 }
 

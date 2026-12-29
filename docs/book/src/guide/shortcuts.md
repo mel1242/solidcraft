@@ -129,7 +129,8 @@ and read the chosen profile with your keys. Choosing a mouse preset in Preferenc
 doesn't change the keyboard profile.
 
 The **Unity** profile and mouse preset follow the Unity 2022.3 and 6000.0 manuals, whose defaults
-for these keys and drags are the same.
+for these keys and drags are the same. One drag differs: in Unity a right drag looks around from where
+the camera is, and here it orbits, as Alt+left drag does.
 
 SolidCraft's own keys already match Fusion's for most tools (E, H, Q, F, M, V, S, A, J, L, R, C,
 T, O, I, P, X and D). Each profile adds:

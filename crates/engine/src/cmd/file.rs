@@ -5884,6 +5884,12 @@ pub(super) fn write_export_file(path: &str, bytes: &[u8]) -> Result<()> {
     })
 }
 
+/// Refuses to write `targets` where one of them is there and may not be replaced
+/// ([`Session::keep_files`]), before any is written.
+fn keep_files(s: &Session, targets: &[(String, &[u8])]) -> Result<()> {
+    if s.keep_files { super::scene_files::refuse_taken(targets.iter().map(|(target, _)| target.as_str())) } else { Ok(()) }
+}
+
 /// An export cancelled while its files were made writes none of them: the reply says it was
 /// cancelled, and nothing is left at the paths it was given.
 fn refuse_cancelled_export() -> Result<()> {
@@ -7180,6 +7186,7 @@ fn export_sdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
         return Err(bad(cmd, format!("{sub} is a file: the model's files are written in a folder of that name")));
     }
     let targets: Vec<(String, &[u8])> = pkg.files.iter().map(|(n, b)| (folder.join(n).to_string_lossy().to_string(), b.as_slice())).collect();
+    keep_files(s, &targets)?;
     for t in std::iter::once(&dir).chain(&subfolders).chain(targets.iter().map(|(t, _)| t)) {
         solidcraft_io::vfs::check_new(t).map_err(|e| EngineError::Other(solidcraft_io::vfs::named(t, &e)))?;
     }
@@ -7380,10 +7387,11 @@ fn jointed_document(s: &Session) -> (std::borrow::Cow<'_, solidcraft_doc::Docume
 
 /// An MJCF export's files: `meshes` in the folder of `path`, then `main` at `path`. Every path is
 /// checked before anything is written; the written paths, in order.
-fn write_package(path: &str, meshes: &[(String, Vec<u8>)], main: &[u8]) -> Result<Vec<String>> {
+fn write_package(s: &Session, path: &str, meshes: &[(String, Vec<u8>)], main: &[u8]) -> Result<Vec<String>> {
     let dir = std::path::Path::new(path).parent().unwrap_or(std::path::Path::new(""));
     let mut targets: Vec<(String, &[u8])> = meshes.iter().map(|(n, b)| (dir.join(n).to_string_lossy().to_string(), b.as_slice())).collect();
     targets.push((path.to_string(), main));
+    keep_files(s, &targets)?;
     for (t, _) in &targets {
         solidcraft_io::vfs::check(t).map_err(|e| EngineError::Other(solidcraft_io::vfs::named(t, &e)))?;
     }
@@ -7520,6 +7528,7 @@ fn export_urdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
     let mut targets: Vec<(String, &[u8])> =
         pkg.meshes.iter().map(|(n, b)| (folder.join(format!("{name_start}{n}")).to_string_lossy().to_string(), b.as_slice())).collect();
     targets.push((path.to_string(), pkg.xml.as_bytes()));
+    keep_files(s, &targets)?;
     for (t, _) in &targets {
         solidcraft_io::vfs::check(t).map_err(|e| EngineError::Other(solidcraft_io::vfs::named(t, &e)))?;
     }
@@ -7571,7 +7580,7 @@ fn export_mjcf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
     let (doc, held) = jointed_document(s);
     let mut pkg = solidcraft_io::mjcf_with(&doc, &doc.painted(&st), &stem, &options)?;
     pkg.warnings.extend(held.iter().map(|n| held_warning(n)));
-    let written = write_package(path, &pkg.meshes, pkg.xml.as_bytes())?;
+    let written = write_package(s, path, &pkg.meshes, pkg.xml.as_bytes())?;
     let mut reply = json!({
         "path": path, "format": "Mjcf", "files": written, "bodies": pkg.bodies, "joints": pkg.joints,
         "equalities": pkg.equalities, "warnings": pkg.warnings,

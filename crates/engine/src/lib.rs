@@ -1826,6 +1826,9 @@ pub struct Session {
     /// builds the edited feature itself at its own place right after, so building the
     /// constructor's temporary copy too would build the same round twice.
     pub(crate) construct_only: bool,
+    /// An export that writes several files replaces none that is there: `file.convert`'s own
+    /// session, which is not the user's, without `overwrite`.
+    pub(crate) keep_files: bool,
     /// A new feature, or a feature edit, whose build fails is kept in the timeline in its failed
     /// state instead of being refused ([`Session::set_keep_failed_features`]).
     pub(crate) keep_failed_features: bool,
@@ -3384,6 +3387,7 @@ impl Session {
             redo_watch: None,
             redefining: None,
             construct_only: false,
+            keep_files: false,
             keep_failed_features: false,
             active_sketch: None,
             sketching_view: None,
@@ -7918,6 +7922,7 @@ impl Session {
             redo_watch: Some(redo_watch),
             redefining: None,
             construct_only: false,
+            keep_files: false,
             keep_failed_features: self.keep_failed_features,
             active_sketch: self.active_sketch,
             sketching_view: self.sketching_view,
@@ -8226,6 +8231,7 @@ impl Session {
             redo_watch: None,
             redefining: None,
             construct_only: false,
+            keep_files: false,
             keep_failed_features: false,
             active_sketch: None,
             sketching_view: None,

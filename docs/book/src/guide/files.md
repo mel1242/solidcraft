@@ -335,12 +335,13 @@ prefab uses are read from the project's own files, such as FBX. `file.unity_cont
 `doc.open` and `file.insert_unity` take the chosen ones in `models`. Without a choice they read the
 prefabs, models and meshes that no other prefab uses, or the scenes when there are none.
 
-`file.convert` writes one 3D file as another without opening it in the design. Between FBX, Blender, Unity,
-GLB and OBJ it keeps the meshes with their texture coordinates and colours, the shape keys, the materials
-with their images, the objects and the layers (Blender collections, FBX display layers and Unity layers),
-where the format written has them; the reply's `warnings` say what it has no place for. To STL, 3MF and the
-other formats it writes the meshes as the file shows them, ready to print. `shape_keys` sets shape keys
-first, by name:
+`file.convert` writes one 3D file as another without opening it in the design. From FBX, Blender, glTF and
+Unity files to FBX, Blender, Unity, GLB and OBJ it keeps the meshes with their texture coordinates and
+colours, the shape keys, the materials with their images, the objects and the layers (Blender collections,
+FBX display layers and Unity layers), where the format written has them; the reply's `warnings` say what it
+has no place for. From any other file it writes the bodies with their looks. To STL, 3MF and the other
+formats it writes the meshes as the file shows them, ready to print. It replaces no file unless `overwrite`
+is true. `shape_keys` sets shape keys first, by name:
 
 ```sh
 solidcraft-cli exec file.convert '{"input": "face.fbx", "output": "face.3mf", "shape_keys": {"Smile": 1}}'

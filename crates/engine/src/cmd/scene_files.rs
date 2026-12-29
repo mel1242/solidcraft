@@ -32,7 +32,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("file.convert", "Conver
     .contract(&CONVERT_CONTRACT)
     .output(output_schema_for::<ConvertResult>)
     .params(concat!(
-        "input: the 3D file to read (.fbx, .blend, .unitypackage, a .unity or .prefab in its Unity project, the project's folder or a .zip of it, or any file SolidCraft opens); ",
+        "input: the 3D file to read (.fbx, .blend, .glb, .gltf, .unitypackage, a .unity or .prefab in its Unity project, the project's folder or a .zip of it, or any file SolidCraft opens); ",
         "output: the file to write (.fbx, .blend, .unitypackage, .glb, .obj, .stl, .3mf or another format file.export writes; with format: unity-project a .zip or the folder to make); ",
         "format?: as file.export takes it (default from the extension); ",
         "asset?: the part of a Unity package or project to read, by its path in it or the end of one (default its prefabs, models and meshes that no other prefab uses, else its scenes); ",
@@ -40,7 +40,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("file.convert", "Conver
         "fbx_preset?: blender|unity (the program an FBX file is for: its axes and FBX version; default neither); fbx_custom?: bool (with fbx_preset, default false: true writes it so that the program reads all of it); ",
         "unity_version?: 2022.3|6000.0 (a project; default 2022.3); unity_pipeline?: built-in|universal (a package's materials; default built-in); ",
         "overwrite?: bool (default false) ",
-        "→ {input, path, bytes, format, files, objects, meshes, shape_keys, materials, textures, layers, warnings}: between FBX, Blender, Unity, GLB and OBJ, meshes, shape keys, materials, images, objects and layers are kept where the format has them; to a format for printing the meshes are written as the file shows them. The open design is unchanged",
+        "→ {input, path, bytes, format, files, objects, meshes, shape_keys, materials, textures, layers, warnings}: from FBX, Blender, glTF and Unity files to FBX, Blender, Unity, GLB and OBJ, meshes, shape keys, materials, images, objects and layers are kept where the format has them; from any other file the bodies and their looks are; to a format for printing the meshes are written as the file shows them. The open design is unchanged",
     ))];
 
 /// `fbx_preset` and `fbx_custom` for an FBX file, `unity_version` and `unity_pipeline` for a Unity
@@ -223,15 +223,21 @@ fn write(scene: &Scene, path: &str, format: SceneFormat, options: &WriteOptions,
             files.into_iter().map(|(file, bytes)| (folder.with_file_name(file).to_string_lossy().into_owned(), bytes)).collect()
         }
     };
-    if overwrite == Overwrite::No
-        && let Some((taken, _)) = targets.iter().find(|(target, _)| solidcraft_io::vfs::exists(target))
-    {
-        return Err(EngineError::Other(format!("{taken} is already there: give another output, or overwrite: true to replace it")));
+    if overwrite == Overwrite::No {
+        refuse_taken(targets.iter().map(|(target, _)| target.as_str()))?;
     }
     for (target, bytes) in &targets {
         write_export_file(target, bytes)?;
     }
     Ok(Written { bytes: targets.iter().map(|t| t.1.len()).sum(), files: targets.into_iter().map(|t| t.0).collect(), warnings })
+}
+
+/// Refuses files to write of which one is there already.
+pub(super) fn refuse_taken<'a>(mut targets: impl Iterator<Item = &'a str>) -> Result<()> {
+    match targets.find(|target| solidcraft_io::vfs::exists(target)) {
+        Some(taken) => Err(EngineError::Other(format!("{taken} is already there: give another output, or overwrite: true to replace it"))),
+        None => Ok(()),
+    }
 }
 
 fn convert(_s: &mut Session, p: &Value) -> Result<Value> {
@@ -252,18 +258,19 @@ fn convert(_s: &mut Session, p: &Value) -> Result<Value> {
     let options = write_options(p, cmd, format)?;
     let asset = str_(p, "asset").filter(|a| !a.trim().is_empty());
     let target = format.scene().or_else(|| SceneFormat::of(format.extension()).filter(|_| [Format::GLB, Format::OBJ].contains(&format)));
-    if overwrite == Overwrite::No && target.is_none() && solidcraft_io::vfs::exists(output) {
-        return Err(bad(cmd, format!("{output} is already there: give another output, or overwrite: true to replace it")));
+    // Before a long conversion; the files beside this one are known once it is done.
+    if overwrite == Overwrite::No && target.is_none() && solidcraft_io::vfs::is_file(output) {
+        refuse_taken(std::iter::once(output))?;
     }
     let mut warnings = Vec::new();
     let read = read_scene(input, asset)?;
     if read.is_none() && (asset.is_some() || !weights.is_empty()) {
-        return Err(bad(cmd, "`asset` and `shape_keys` are for FBX, Blender and Unity files"));
+        return Err(bad(cmd, "`asset` is for Unity files, and `shape_keys` for FBX, Blender, glTF and Unity ones"));
     }
     let mut reply = ConvertResult { input: input.to_string(), path: output.to_string(), format: format!("{format:?}"), ..Default::default() };
     // Without a scene file to read or to write, or for a format with no place for one, a design of
     // its own stands between: the open one is left as it is.
-    let mut between = Session::default();
+    let mut between = Session { keep_files: overwrite == Overwrite::No, ..Session::default() };
     let scene = match (read, target) {
         (Some(mut scene), target) => {
             let missing = scenes::set_shape_keys(&mut scene, &weights);
@@ -272,7 +279,7 @@ fn convert(_s: &mut Session, p: &Value) -> Result<Value> {
                 let known = if known.is_empty() { "it has none".to_string() } else { format!("it has {}", known.join(", ")) };
                 return Err(bad(cmd, format!("no shape key is named {}: {known}", missing.join(", "))));
             }
-            count(&mut reply, &scene);
+            count(&mut reply, Holds::of(&scene));
             if target.is_none() {
                 file::add_scene(&mut between, input, scene, &mut warnings)?;
                 None
@@ -284,13 +291,15 @@ fn convert(_s: &mut Session, p: &Value) -> Result<Value> {
         (None, _) => {
             let opened = between.execute("doc.open", &json!({"path": input}))?;
             warnings.extend(warnings_of(&opened));
+            // A design without bodies holds none of what is counted.
+            let holds = scenes::holds_of_design(&between.doc, &between.model.state(), &*between.world_state()?);
+            count(&mut reply, holds.unwrap_or_default());
             None
         }
     };
     let scene = match (scene, target) {
         (None, Some(_)) => {
             let mut scene = design_scene(&between, cmd, output, &[], solidcraft_io::MeshQuality::default(), true, None)?;
-            count(&mut reply, &scene);
             warnings.append(&mut scene.notes);
             Some(scene)
         }
@@ -308,8 +317,17 @@ fn convert(_s: &mut Session, p: &Value) -> Result<Value> {
                 export["format"] = json!(named);
             }
             let written = between.execute("file.export", &export)?;
-            reply.bytes = written.get("bytes").and_then(Value::as_u64).unwrap_or_default() as usize;
-            reply.files = vec![output.to_string()];
+            let list = written.get("files").and_then(Value::as_array).into_iter().flatten();
+            reply.files = list.filter_map(Value::as_str).map(str::to_string).collect();
+            if reply.files.is_empty() {
+                reply.files.push(output.to_string());
+            }
+            // The exports write the files beside it first.
+            if let Some(files) = reply.files.iter().position(|f| f == output).and_then(|at| reply.files.get_mut(..=at)) {
+                files.rotate_right(1);
+            }
+            reply.bytes = reply.files.iter().filter_map(|f| solidcraft_io::vfs::len(f).ok()).sum::<u64>() as usize;
+            reply.path = str_(&written, "path").unwrap_or(output).to_string();
             warnings.extend(warnings_of(&written));
         }
     }
@@ -328,8 +346,7 @@ pub(super) fn each_once(mut warnings: Vec<String>) -> Vec<String> {
     warnings
 }
 
-fn count(reply: &mut ConvertResult, scene: &Scene) {
-    let holds = Holds::of(scene);
+fn count(reply: &mut ConvertResult, holds: Holds) {
     (reply.objects, reply.meshes, reply.shape_keys) = (holds.objects, holds.meshes, holds.shape_keys);
     (reply.materials, reply.textures, reply.layers) = (holds.materials, holds.textures, holds.layers);
 }
@@ -350,7 +367,7 @@ fn weights(p: &Value, cmd: &str) -> Result<BTreeMap<String, f64>> {
     }
 }
 
-/// The scene in an FBX, Blender or Unity file; `None` for any other file.
+/// The scene in an FBX, Blender, glTF or Unity file; `None` for any other file.
 fn read_scene(input: &str, asset: Option<&str>) -> Result<Option<Scene>> {
     let named = |e: solidcraft_io::IoError| EngineError::Other(format!("{input}: {e}"));
     if scenes::is_unity_project(input) {

@@ -11,9 +11,9 @@ use super::file::{FbxPresetParam, UnityPipelineParam, UnityVersionParam};
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ConvertParams {
-    /// The file to read: FBX, Blender (.blend), a Unity package (.unitypackage), a scene or prefab
-    /// in a Unity project (.unity, .prefab), the project's folder or a .zip of it, or any other
-    /// file SolidCraft opens.
+    /// The file to read: FBX, Blender (.blend), glTF (.glb, .gltf), a Unity package
+    /// (.unitypackage), a scene or prefab in a Unity project (.unity, .prefab), the project's folder
+    /// or a .zip of it, or any other file SolidCraft opens.
     pub input: String,
     /// The file to write: .fbx, .blend, .unitypackage, .glb, .obj, .stl, .3mf or another format
     /// `file.export` writes. With `format: unity-project`, a .zip or the folder to make.
