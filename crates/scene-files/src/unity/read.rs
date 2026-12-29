@@ -3,13 +3,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
-use cad_geom::affine::{self, Matrix};
+use cad_geom::affine;
 use cad_geom::trs::{self, Trs};
 use solidcraft_color::srgb;
 
 use super::hash::file_id;
 use super::yaml::{self, Object, Yaml};
 use super::{mesh, package, shapes};
+use crate::frame::Frame;
 use crate::scene::{file_name, last_part};
 use crate::{Channel, Error, Layer, Loader, Map, Material, Mesh, Node, Pick, Result, Scene, Texture, blend, fbx, limits};
 
@@ -20,30 +21,20 @@ const MAX_ASSETS: usize = 200;
 /// The ids of the only object in a material or mesh file, and of a built-in library.
 const MESH_CLASS: i64 = 4_300_000;
 
-/// Unity's frame (metres, Y up, left-handed) to the scene's.
-fn to_scene() -> Matrix {
-    affine::from_axes([[-1000.0, 0.0, 0.0], [0.0, 0.0, 1000.0], [0.0, -1000.0, 0.0]], [0.0; 3])
-}
-
-/// The scene's frame to Unity's.
-pub(super) fn from_scene() -> Matrix {
-    affine::from_axes([[-0.001, 0.0, 0.0], [0.0, 0.0, -0.001], [0.0, 0.001, 0.0]], [0.0; 3])
-}
-
 /// What an asset is by its name.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(super) enum Kind {
     Scene,
     Prefab,
     Model,
     Other,
 }
 
-fn extension(path: &str) -> String {
+pub(super) fn extension(path: &str) -> String {
     last_part(path).rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default()
 }
 
-fn kind(path: &str) -> Kind {
+pub(super) fn kind(path: &str) -> Kind {
     match extension(path).as_str() {
         "unity" => Kind::Scene,
         "prefab" => Kind::Prefab,
@@ -54,7 +45,7 @@ fn kind(path: &str) -> Kind {
 
 /// A reference to an object: the asset's GUID (empty: the same file) and the object's id in it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct Ref {
+pub(super) struct Ref {
     guid: String,
     id: i64,
 }
@@ -74,18 +65,18 @@ impl Ref {
 
 /// A GameObject while prefabs are put together, placed as Unity places it.
 #[derive(Clone, Debug)]
-struct Thing {
-    name: String,
-    parent: Option<usize>,
-    place: Trs,
-    mesh: Option<Ref>,
-    materials: Vec<Option<Ref>>,
-    active: bool,
+pub(super) struct Thing {
+    pub name: String,
+    pub parent: Option<usize>,
+    pub place: Trs,
+    pub mesh: Option<Ref>,
+    pub materials: Vec<Option<Ref>>,
+    pub active: bool,
     /// Whether what it draws is switched on.
-    drawn: bool,
-    layer: usize,
+    pub drawn: bool,
+    pub layer: usize,
     /// Its blend shapes' weights, in per cent.
-    weights: Vec<f64>,
+    pub weights: Vec<f64>,
 }
 
 impl Thing {
@@ -106,13 +97,13 @@ impl Thing {
 
 /// An asset's GameObjects, parents first, and which one each id in the asset belongs to.
 #[derive(Clone, Debug, Default)]
-struct Parts {
-    things: Vec<Thing>,
-    ids: HashMap<i64, usize>,
+pub(super) struct Parts {
+    pub things: Vec<Thing>,
+    pub ids: HashMap<i64, usize>,
 }
 
 /// A model file read once.
-struct Model {
+struct ModelFile {
     scene: Scene,
     /// Its meshes and materials by the ids Unity gives them.
     meshes: HashMap<i64, usize>,
@@ -121,36 +112,31 @@ struct Model {
 
 /// The assets of a project or package, and what was read of them.
 pub struct Project<'a> {
-    paths: BTreeMap<String, String>,
+    /// The assets' paths by their GUIDs.
+    pub(super) paths: BTreeMap<String, String>,
     guids: HashMap<String, String>,
-    load: Loader<'a>,
+    pub(super) load: Loader<'a>,
     parts: HashMap<String, Rc<Parts>>,
-    models: HashMap<String, Option<Rc<Model>>>,
+    models: HashMap<String, Option<Rc<ModelFile>>>,
     layer_names: Vec<String>,
     notes: Vec<String>,
 }
 
-/// Reads a package: its scenes, else its prefabs and models that are not part of another, or only
-/// the asset `only` names by path (or by the end of it).
+/// The files of a package by their paths in a project, each with the `.meta` file that names it.
 ///
 /// # Errors
-/// It is not a Unity package, is damaged, has nothing with a shape, or is over the size limits.
-pub fn read_package(bytes: &[u8], only: Option<&str>) -> Result<Scene> {
+/// It is not a Unity package, is damaged, or is over the size limits.
+pub fn package_files(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>> {
     let mut files: HashMap<String, Vec<u8>> = HashMap::new();
     for asset in package::read(bytes)? {
-        if let Some(meta) = asset.meta {
-            files.insert(format!("{}.meta", asset.path), meta);
-        } else {
-            // A package may leave the settings out; its folder still names the GUID.
-            files.insert(format!("{}.meta", asset.path), format!("fileFormatVersion: 2\nguid: {}\n", asset.guid).into_bytes());
-        }
+        // A package may leave the settings out; its folder still names the GUID.
+        let meta = asset.meta.unwrap_or_else(|| format!("fileFormatVersion: 2\nguid: {}\n", asset.guid).into_bytes());
+        files.insert(format!("{}.meta", asset.path), meta);
         if let Some(bytes) = asset.bytes {
             files.insert(asset.path, bytes);
         }
     }
-    let list: Vec<String> = files.keys().cloned().collect();
-    let mut load = |path: &str| files.get(path).cloned().ok_or_else(|| format!("{path} is not in the package"));
-    Project::open(&list, &mut load)?.read(only)
+    Ok(files)
 }
 
 impl<'a> Project<'a> {
@@ -190,11 +176,12 @@ impl<'a> Project<'a> {
         }
     }
 
-    /// Reads the asset `only` names, or what the project shows without one.
+    /// Reads the asset `only` names; without one the prefabs, models and meshes that no other
+    /// uses, else the scenes.
     ///
     /// # Errors
     /// Nothing in it has a shape, `only` names no asset, or it is over the size limits.
-    pub fn read(mut self, only: Option<&str>) -> Result<Scene> {
+    pub fn read(&mut self, only: Option<&str>) -> Result<Scene> {
         let chosen = match only {
             Some(name) => vec![self.named(name)?],
             None => self.shown()?,
@@ -202,7 +189,7 @@ impl<'a> Project<'a> {
         let mut all = Parts::default();
         let single = chosen.len() == 1;
         for guid in &chosen {
-            let path = self.paths.get(guid).cloned().unwrap_or_default();
+            let path = self.path(guid);
             let parts = match self.parts(guid, 0) {
                 Ok(parts) => parts,
                 Err(e) if single => return Err(e),
@@ -217,15 +204,36 @@ impl<'a> Project<'a> {
                 t
             }));
         }
-        let name = match chosen.as_slice() {
-            [guid] => self.paths.get(guid).map(|p| stem(p)).unwrap_or_default(),
-            _ => String::new(),
-        };
+        let name = if let [guid] = chosen.as_slice() { stem(&self.path(guid)) } else { String::new() };
         self.scene(all, name)
     }
 
+    pub(super) fn path(&self, guid: &str) -> String {
+        self.paths.get(guid).cloned().unwrap_or_default()
+    }
+
+    /// The assets the prefabs show.
+    pub(super) fn used(&mut self) -> HashSet<String> {
+        let prefabs = self.of_kind(Kind::Prefab);
+        let mut used = HashSet::new();
+        for guid in &prefabs {
+            let path = self.path(guid);
+            if let Ok(bytes) = (self.load)(&path) {
+                used.extend(guids_in(&bytes).into_iter().filter(|g| g != guid));
+            }
+        }
+        used
+    }
+
+    /// The GUIDs of the assets of one kind, in the order of their paths.
+    fn of_kind(&self, want: Kind) -> Vec<String> {
+        let mut list: Vec<(&String, &String)> = self.paths.iter().filter(|(_, path)| kind(path) == want).map(|(g, p)| (p, g)).collect();
+        list.sort();
+        list.into_iter().map(|(_, guid)| guid.clone()).collect()
+    }
+
     /// The GUID of the asset with this path, or with this end of one.
-    fn named(&self, name: &str) -> Result<String> {
+    pub(super) fn named(&self, name: &str) -> Result<String> {
         let name = name.replace('\\', "/");
         if let Some(guid) = self.guids.get(&name) {
             return Ok(guid.clone());
@@ -240,32 +248,21 @@ impl<'a> Project<'a> {
         }
     }
 
-    /// The scenes; without one, the prefabs and models that no other uses.
+    /// The prefabs and models that no other prefab uses; without any, the mesh assets, and without
+    /// those the scenes.
     fn shown(&mut self) -> Result<Vec<String>> {
-        let of = |paths: &BTreeMap<String, String>, want: Kind| -> Vec<String> {
-            let mut list: Vec<(&String, &String)> = paths.iter().filter(|(_, path)| kind(path) == want).map(|(g, p)| (p, g)).collect();
-            list.sort();
-            list.into_iter().map(|(_, guid)| guid.clone()).collect()
-        };
-        let mut chosen = of(&self.paths, Kind::Scene);
-        if chosen.is_empty() {
-            let prefabs = of(&self.paths, Kind::Prefab);
-            let mut used: HashSet<String> = HashSet::new();
-            if prefabs.len() <= MAX_ASSETS {
-                for guid in &prefabs {
-                    let Some(bytes) = self.paths.get(guid).and_then(|path| (self.load)(path).ok()) else { continue };
-                    used.extend(guids_in(&bytes).into_iter().filter(|g| g != guid));
-                }
-            }
-            chosen = prefabs;
-            chosen.extend(of(&self.paths, Kind::Model));
+        let mut chosen = self.of_kind(Kind::Prefab);
+        chosen.extend(self.of_kind(Kind::Model));
+        if !chosen.is_empty() {
+            let used = self.used();
             chosen.retain(|guid| !used.contains(guid));
         }
         if chosen.is_empty() {
-            // Mesh assets alone.
-            let meshes: Vec<String> =
-                self.paths.iter().filter(|(_, p)| matches!(extension(p).as_str(), "asset" | "mesh")).map(|(g, _)| g.clone()).collect();
-            chosen.extend(meshes);
+            let others: Vec<(String, String)> = self.paths.iter().map(|(guid, path)| (guid.clone(), path.clone())).collect();
+            chosen.extend(others.into_iter().filter(|(_, path)| self.is_mesh(path)).map(|(guid, _)| guid));
+        }
+        if chosen.is_empty() {
+            chosen = self.of_kind(Kind::Scene);
         }
         if chosen.is_empty() {
             return Err(Error::Invalid("the Unity project or package has no scene, prefab, model or mesh".into()));
@@ -278,7 +275,7 @@ impl<'a> Project<'a> {
     }
 
     /// The GameObjects of an asset.
-    fn parts(&mut self, guid: &str, level: usize) -> Result<Rc<Parts>> {
+    pub(super) fn parts(&mut self, guid: &str, level: usize) -> Result<Rc<Parts>> {
         if let Some(done) = self.parts.get(guid) {
             return Ok(done.clone());
         }
@@ -358,12 +355,12 @@ impl<'a> Project<'a> {
     }
 
     /// A model file, in Unity's frame, with the materials its import settings give it.
-    fn model(&mut self, guid: &str) -> Option<Rc<Model>> {
+    fn model(&mut self, guid: &str) -> Option<Rc<ModelFile>> {
         if let Some(done) = self.models.get(guid) {
             return done.clone();
         }
         let path = self.paths.get(guid).cloned()?;
-        let read = self.read_model(guid, &path);
+        let read = self.read_model_file(guid, &path);
         let model = match read {
             Ok(model) => Some(Rc::new(model)),
             Err(e) => {
@@ -375,7 +372,7 @@ impl<'a> Project<'a> {
         model
     }
 
-    fn read_model(&mut self, guid: &str, path: &str) -> Result<Model> {
+    fn read_model_file(&mut self, guid: &str, path: &str) -> Result<ModelFile> {
         let bytes = (self.load)(path).map_err(Error::Invalid)?;
         let meta = (self.load)(&format!("{path}.meta")).unwrap_or_default();
         let meta = yaml::parse(&String::from_utf8_lossy(&meta))?;
@@ -390,11 +387,11 @@ impl<'a> Project<'a> {
             fbx::read(&bytes, if baked { fbx::Axes::File } else { fbx::Axes::YUp }, &mut beside)?
         };
         let size = settings.get("meshes").real("globalScale", 1.0);
-        let mut change = from_scene();
+        let mut change = Frame::UNITY.from_scene();
         if size > 0.0 && size != 1.0 {
             change = affine::concat(&change, &trs::scale_matrix([size; 3]));
         }
-        let mut scene = scene.in_frame(&change)?.without_shear()?.0;
+        let mut scene = scene.in_frame(&change)?.without_shear("Unity").0;
         for note in std::mem::take(&mut scene.notes) {
             self.note(format!("{}: {note}", last_part(path)));
         }
@@ -442,7 +439,7 @@ impl<'a> Project<'a> {
                 }
             }
         }
-        Ok(Model { scene, meshes, materials })
+        Ok(ModelFile { scene, meshes, materials })
     }
 
     /// The GameObjects of a scene or prefab file.
@@ -653,7 +650,7 @@ impl<'a> Project<'a> {
     }
 
     /// The things as a scene: their meshes and materials looked up, in the scene's frame.
-    fn scene(mut self, all: Parts, name: String) -> Result<Scene> {
+    pub(super) fn scene(&mut self, all: Parts, name: String) -> Result<Scene> {
         let mut scene = Scene { name, ..Default::default() };
         let mut meshes: HashMap<Ref, Option<usize>> = HashMap::new();
         let mut weighed: HashMap<(usize, Vec<u64>), usize> = HashMap::new();
@@ -717,7 +714,7 @@ impl<'a> Project<'a> {
             let why = scene.notes.first().map(|n| format!(" ({n})")).unwrap_or_default();
             return Err(Error::Invalid(format!("the Unity file has no mesh that can be read{why}")));
         }
-        let scene = shared_textures(scene).in_frame(&to_scene())?;
+        let scene = shared_textures(scene).in_frame(&Frame::UNITY.to_scene())?;
         scene.check()?;
         Ok(scene)
     }
@@ -949,7 +946,7 @@ fn guids_in(bytes: &[u8]) -> HashSet<String> {
     text.match_indices("guid: ").filter_map(|(at, mark)| text.get(at + mark.len()..at + mark.len() + 32)).map(str::to_ascii_lowercase).collect()
 }
 
-fn stem(path: &str) -> String {
+pub(super) fn stem(path: &str) -> String {
     let name = last_part(path);
     name.rsplit_once('.').map_or(name, |(s, _)| s).to_string()
 }

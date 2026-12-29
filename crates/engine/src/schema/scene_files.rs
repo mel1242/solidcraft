@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::file::{UnityPipelineParam, UnityVersionParam};
+use super::file::{FbxPresetParam, UnityPipelineParam, UnityVersionParam};
 
 /// Write a 3D file as another format, leaving the open design unchanged.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -23,14 +23,22 @@ pub struct ConvertParams {
     #[serde(default)]
     pub format: Option<String>,
     /// The part of a Unity package or project to read, by its path in it or the end of one
-    /// (`Props/Crate.prefab`). Default: its scenes; without any, its prefabs and models that are
-    /// not part of another.
+    /// (`Props/Crate.prefab`). Default: its prefabs, models and meshes that no other prefab uses;
+    /// without any, its scenes.
     #[serde(default)]
     pub asset: Option<String>,
     /// Shape key (blend shape) weights to set by name, 0 for none and 1 for full. A format without
     /// shape keys, such as STL or 3MF, gets the shape they give. Default: the weights in the file.
     #[serde(default)]
     pub shape_keys: Option<BTreeMap<String, f64>>,
+    /// FBX only: the program the file is for, `blender` (4.5 LTS) or `unity` (2022.3): its axes,
+    /// metres and FBX version. Default: neither.
+    #[serde(default)]
+    pub fbx_preset: Option<FbxPresetParam>,
+    /// FBX with `fbx_preset` only: true writes it so that the program reads all of it. Default:
+    /// false.
+    #[serde(default)]
+    pub fbx_custom: Option<bool>,
     /// Unity project only: the Unity version it opens in, `2022.3` (2022.3.22f1) or `6000.0`
     /// (6000.0.67f1). Default: 2022.3.
     #[serde(default)]

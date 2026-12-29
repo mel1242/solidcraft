@@ -10,19 +10,61 @@ fn back(bytes: &[u8]) -> Result<Scene> {
 #[test]
 fn a_scene_comes_back_from_fbx() {
     let scene = sample();
-    let (bytes, notes) = write(&scene).unwrap();
+    let (bytes, notes) = write(&scene, &Options::default()).unwrap();
     assert!(notes.is_empty(), "{notes:?}");
-    assert!(is_fbx(&bytes));
     let read = back(&bytes).unwrap();
     same(&read, &scene, Loss::default());
     assert!(read.notes.is_empty(), "{:?}", read.notes);
-    assert_eq!(write(&scene).unwrap().0, bytes, "the same scene gives the same file");
+    assert_eq!(write(&scene, &Options::default()).unwrap().0, bytes, "the same scene gives the same file");
+}
+
+/// Every way of writing a file holds the same scene; a custom one names metallic, roughness and
+/// refraction beside FBX's own numbers, and its version is the target's.
+#[test]
+fn a_file_for_each_program_holds_the_same_scene() {
+    let mut scene = sample();
+    // Each object below its parent, so that Unity's root is the one difference.
+    scene.materials[0].ior = 1.33;
+    scene.materials[1].transmission = 0.5;
+    for (target, version, wide) in [(Target::Any, 7400u32, false), (Target::Blender, 7400, false), (Target::Unity, 7700, true)] {
+        for custom in [false, true] {
+            let (bytes, notes) = write(&scene, &Options { target, custom }).unwrap();
+            // Each program's own way with glass is said, and nothing else.
+            let glass = custom && target != Target::Any;
+            assert!(notes.len() == usize::from(glass) && notes.iter().all(|n| n.contains("see-through")), "{target:?}: {notes:?}");
+            assert_eq!(bytes[23..27], version.to_le_bytes());
+            // The first element's end is where the next begins, in the version's own width.
+            let end = if wide {
+                u64::from_le_bytes(bytes[27..35].try_into().unwrap()) as usize
+            } else {
+                u32::from_le_bytes(bytes[27..31].try_into().unwrap()) as usize
+            };
+            assert_eq!(&bytes[end + if wide { 25 } else { 13 }..][..6], b"FileId", "{target:?}");
+            let read = back(&bytes).unwrap();
+            let mut want = scene.clone();
+            let physical = custom && target != Target::Any;
+            // Glass is faded where only a see-through surface can be said.
+            if !physical || target == Target::Unity {
+                want.materials[1].opacity = want.materials[1].faded();
+            }
+            same(&read, &want, Loss { root: custom && target == Target::Unity, ..Loss::default() });
+            let numbers = |s: &Scene| [s.materials[0].ior, s.materials[1].transmission];
+            let held = if !physical {
+                [1.5, 0.0]
+            } else if target == Target::Unity {
+                [1.33, 0.0]
+            } else {
+                [1.33, 0.5]
+            };
+            assert_eq!(numbers(&read), held, "{target:?} {custom}");
+        }
+    }
 }
 
 /// The end of a binary file: its version stands at a multiple of 16, before 120 zeros and 16 bytes.
 #[test]
 fn a_binary_file_ends_as_fbx_files_do() {
-    let (bytes, _) = write(&sample()).unwrap();
+    let (bytes, _) = write(&sample(), &Options::default()).unwrap();
     let end = bytes.len() - 140;
     assert_eq!(end % 16, 0);
     assert_eq!(bytes[end..end + 4], 7400u32.to_le_bytes());
@@ -93,7 +135,6 @@ Connections:  {
 
 #[test]
 fn a_text_file_is_read_to_millimetres_with_z_up() {
-    assert!(is_fbx(TEXT.as_bytes()));
     let scene = back(TEXT.as_bytes()).unwrap();
     assert_eq!((scene.nodes.len(), scene.meshes.len()), (1, 1));
     let world = scene.worlds()[0];
@@ -190,7 +231,7 @@ fn a_file_with_wide_headers_reads_the_same() {
         let head = [out.len() as u64, e.values.len() as u64, size as u64];
         out[start..start + 24].copy_from_slice(head.map(u64::to_le_bytes).as_flattened());
     }
-    let (narrow, _) = write(&sample()).unwrap();
+    let (narrow, _) = write(&sample(), &Options::default()).unwrap();
     let (_, top) = tree::read(&narrow).unwrap();
     let mut bytes = tree::MAGIC.to_vec();
     bytes.extend([0x1a, 0]);
@@ -217,7 +258,9 @@ fn an_object_enlarged_for_its_unit_is_brought_to_its_size() {
 
 #[test]
 fn hostile_fbx_never_panics() {
-    hostile(&write(&sample()).unwrap().0, back);
+    for target in [Target::Blender, Target::Unity] {
+        hostile(&write(&sample(), &Options { target, custom: true }).unwrap().0, back);
+    }
     hostile(TEXT.as_bytes(), back);
     // An object in itself, and an array that says it is far larger than it is.
     let looped = TEXT.replace("C: \"OO\",200,0", "C: \"OO\",200,200");

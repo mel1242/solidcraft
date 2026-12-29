@@ -1,67 +1,66 @@
-//! A [`Scene`] as a binary FBX 7.4 file, in metres with Y up.
+//! A [`Scene`] as a binary FBX file, in the version and frame of its [`Preset`].
 //!
 //! Metres (a unit scale of 100 cm) give every object the scale 1 in Unity and Blender alike.
-//! Material numbers are written the way Blender's own files have them, which is what importers
-//! without a PBR standard for FBX look for.
 
 use std::collections::{BTreeMap, HashMap};
 
-use cad_geom::affine;
 use cad_geom::trs::{matrix_turns_xyz, quaternion_matrix};
 use solidcraft_color::srgb;
 
+use super::material::{videos, write_material};
+use super::preset::{Options, Preset};
 use super::tree::{self, CREATED, Element, FILE_ID, Value};
-use crate::scene::{Names, file_name};
-use crate::{Channel, Map, Material, Mesh, Pick, Result, Scene, Texture};
+use crate::scene::Names;
+use crate::{Material, Mesh, Result, Scene};
 
 /// Ids stay above 32 bits so that every reader takes them for ids.
 const FIRST_ID: i64 = 1 << 33;
 /// FBX's clock: ticks in a second.
 const SECOND: i64 = 46_186_158_000;
 
-fn el(name: &str, values: Vec<Value>) -> Element {
+pub(super) fn el(name: &str, values: Vec<Value>) -> Element {
     Element::new(name, values)
 }
 
-fn one(name: &str, value: impl Into<Value>) -> Element {
+pub(super) fn one(name: &str, value: impl Into<Value>) -> Element {
     el(name, vec![value.into()])
 }
 
 /// A setting of `Properties70`.
-fn p(name: &str, kind: &str, label: &str, flags: &str, values: impl IntoIterator<Item = Value>) -> Element {
+pub(super) fn p(name: &str, kind: &str, label: &str, flags: &str, values: impl IntoIterator<Item = Value>) -> Element {
     el("P", [name, kind, label, flags].into_iter().map(Value::from).chain(values).collect())
 }
 
-fn number(name: &str, value: f64) -> Element {
+pub(super) fn number(name: &str, value: f64) -> Element {
     p(name, "Number", "", "A", [value.into()])
 }
 
-fn int(name: &str, value: i64) -> Element {
+pub(super) fn int(name: &str, value: i64) -> Element {
     p(name, "int", "Integer", "", [value.into()])
 }
 
-fn color(name: &str, c: [f64; 3]) -> Element {
+pub(super) fn color(name: &str, c: [f64; 3]) -> Element {
     p(name, "Color", "", "A", c.map(Value::from))
 }
 
-fn vector(name: &str, kind: &str, v: [f64; 3]) -> Element {
+pub(super) fn vector(name: &str, kind: &str, v: [f64; 3]) -> Element {
     p(name, kind, "", "A", v.map(Value::from))
 }
 
-fn settings(list: Vec<Element>) -> Element {
+pub(super) fn settings(list: Vec<Element>) -> Element {
     el("Properties70", vec![]).with(list)
 }
 
 /// The objects being written, and the links between them.
 #[derive(Default)]
-struct Objects {
+pub(super) struct Objects {
     list: Vec<Element>,
     links: Vec<Element>,
     counts: BTreeMap<&'static str, i64>,
 }
 
 impl Objects {
-    fn add(&mut self, class: &'static str, label: &str, name: &str, kind: &str, children: Vec<Element>) -> i64 {
+    pub fn add(&mut self, class: &'static str, label: &str, name: &str, kind: &str, children: Vec<Element>) -> i64 {
         let id = FIRST_ID + self.list.len() as i64;
         let title = Value::Text(format!("{name}\0\u{1}{label}").into_bytes());
         self.list.push(el(class, vec![Value::Long(id), title, kind.into()]).with(children));
@@ -70,29 +69,28 @@ impl Objects {
     }
 
     /// Puts `child` below `parent` (0: the scene), driving its setting `drives` when one is given.
-    fn link(&mut self, child: i64, parent: i64, drives: Option<&str>) {
+    pub fn link(&mut self, child: i64, parent: i64, drives: Option<&str>) {
         let kind = if drives.is_some() { "OP" } else { "OO" };
         let ends = vec![kind.into(), Value::Long(child), Value::Long(parent)];
         self.links.push(el("C", ends.into_iter().chain(drives.map(Value::from)).collect()));
     }
 }
 
-/// Writes the scene, its images inside the file, and gives what the file could not hold.
+/// Writes the scene for the program `options` names, its images inside the file, and gives what
+/// the file could not hold.
 ///
 /// # Errors
 /// The scene is not whole ([`Scene::check`]) or too large for the format.
-pub fn write(scene: &Scene) -> Result<(Vec<u8>, Vec<String>)> {
+pub fn write(scene: &Scene, options: &Options) -> Result<(Vec<u8>, Vec<String>)> {
     scene.check()?;
-    // Millimetres with Z up to metres with Y up.
-    let change = affine::from_axes([[0.001, 0.0, 0.0], [0.0, 0.0, -0.001], [0.0, 0.001, 0.0]], [0.0; 3]);
-    let (scene, baked) = scene.clone().in_frame(&change)?.without_shear()?;
-    let mut notes: Vec<String> =
-        baked.iter().map(|n| format!("\"{n}\" is skewed, which FBX can't place: it is written at the top with its shape as seen")).collect();
+    let preset = options.preset();
+    let (mut scene, mut notes) = scene.clone().in_frame(&preset.frame.from_scene())?.without_shear("FBX");
+    preset.fit(&mut scene, &mut notes);
     let mut out = Objects::default();
     let images = videos(&scene.textures, &mut out);
     let mut materials = Vec::with_capacity(scene.materials.len());
     for material in &scene.materials {
-        materials.push(write_material(material, &images, &mut out, &mut notes));
+        materials.push(write_material(material, preset.looks, &images, &mut out, &mut notes));
     }
     let meshes: Vec<i64> = scene.meshes.iter().map(|mesh| write_mesh(mesh, &mut out)).collect();
     let mut nodes: Vec<i64> = Vec::with_capacity(scene.nodes.len());
@@ -118,7 +116,7 @@ pub fn write(scene: &Scene) -> Result<(Vec<u8>, Vec<String>)> {
                     Some(material) => out.link(*material, id, None),
                     // Faces name a material by its place among the object's, so a gap needs one.
                     None => {
-                        let material = write_material(&Material::new("Material"), &images, &mut out, &mut notes);
+                        let material = write_material(&Material::new("Material"), preset.looks, &images, &mut out, &mut notes);
                         out.link(material, id, None);
                     }
                 }
@@ -148,19 +146,20 @@ pub fn write(scene: &Scene) -> Result<(Vec<u8>, Vec<String>)> {
     if scene.layers.iter().any(|l| l.parent.is_some()) {
         notes.push("layers inside layers are written side by side".into());
     }
-    Ok((tree::write(&file(&scene.name, out))?, notes))
+    Ok((tree::write(preset.version, &file(&scene.name, &preset, out))?, notes))
 }
 
 /// The file's top elements around its objects.
-fn file(name: &str, objects: Objects) -> Vec<Element> {
+fn file(name: &str, preset: &Preset, objects: Objects) -> Vec<Element> {
     let creator = concat!("SolidCraft ", env!("CARGO_PKG_VERSION"));
     let stamp = [("Version", 1000), ("Year", 1970), ("Month", 1), ("Day", 1), ("Hour", 10), ("Minute", 0), ("Second", 0), ("Millisecond", 0)];
     let time = |name: &str, at: i64| p(name, "KTime", "Time", "", [Value::Long(at)]);
+    let (up, front, front_sign) = preset.axes;
     let global = vec![
-        int("UpAxis", 1),
+        int("UpAxis", up),
         int("UpAxisSign", 1),
-        int("FrontAxis", 2),
-        int("FrontAxisSign", 1),
+        int("FrontAxis", front),
+        int("FrontAxisSign", front_sign),
         int("CoordAxis", 0),
         int("CoordAxisSign", 1),
         int("OriginalUpAxis", -1),
@@ -180,7 +179,7 @@ fn file(name: &str, objects: Objects) -> Vec<Element> {
     vec![
         el("FBXHeaderExtension", vec![]).with([
             one("FBXHeaderVersion", 1003),
-            one("FBXVersion", 7400),
+            one("FBXVersion", i64::from(preset.version)),
             one("EncryptionType", 0),
             el("CreationTimeStamp", vec![]).with(stamp.map(|(name, n)| one(name, n))),
             one("Creator", creator),
@@ -311,102 +310,4 @@ fn write_mesh(mesh: &Mesh, out: &mut Objects) -> i64 {
         }
     }
     id
-}
-
-/// Each image's object and file name.
-fn videos(textures: &[Texture], out: &mut Objects) -> Vec<(i64, String)> {
-    let mut names = Names::default();
-    textures
-        .iter()
-        .map(|t| {
-            let file = names.unique(&file_name(&t.file, "Texture.png"), "Texture.png");
-            let body = vec![
-                one("Type", "Clip"),
-                settings(vec![p("Path", "KString", "XRefUrl", "", [file.as_str().into()])]),
-                one("UseMipMap", 0),
-                one("Filename", file.as_str()),
-                one("RelativeFilename", file.as_str()),
-            ];
-            let content = (!t.bytes.is_empty()).then(|| one("Content", Value::Raw(t.bytes.to_vec())));
-            (out.add("Video", "Video", &t.name, "Clip", body.into_iter().chain(content).collect()), file)
-        })
-        .collect()
-}
-
-fn write_material(m: &Material, images: &[(i64, String)], out: &mut Objects, notes: &mut Vec<String>) -> i64 {
-    // How bright the light is, and its colour at full brightness.
-    let strength = m.emission.iter().copied().fold(0.0, f64::max);
-    let light = if strength > 0.0 { m.emission.map(|v| v / strength) } else { [0.0; 3] };
-    let shine = (1.0 - m.roughness) * (1.0 - m.roughness) * 100.0;
-    let bump = m.maps.get(&Channel::Normal).map_or(1.0, |map| map.strength);
-    let list = vec![
-        p("ShadingModel", "KString", "", "", ["Phong".into()]),
-        color("EmissiveColor", light),
-        number("EmissiveFactor", strength),
-        color("AmbientColor", [0.0; 3]),
-        number("AmbientFactor", 0.0),
-        color("DiffuseColor", m.color),
-        number("DiffuseFactor", 1.0),
-        color("TransparentColor", [1.0; 3]),
-        number("TransparencyFactor", 1.0 - m.opacity),
-        number("Opacity", m.opacity),
-        number("BumpFactor", bump),
-        color("SpecularColor", [1.0; 3]),
-        number("SpecularFactor", 0.25),
-        number("Shininess", shine),
-        number("ShininessExponent", shine),
-        color("ReflectionColor", [1.0; 3]),
-        number("ReflectionFactor", m.metallic),
-    ];
-    let body = vec![one("Version", 102), one("ShadingModel", "Phong"), one("MultiLayer", 0), settings(list)];
-    let id = out.add("Material", "Material", &m.name, "", body);
-    for (channel, map) in &m.maps {
-        let drives = match channel {
-            Channel::Color => "DiffuseColor",
-            Channel::Opacity => "TransparencyFactor",
-            Channel::Metallic => "ReflectionFactor",
-            Channel::Roughness => "ShininessExponent",
-            Channel::Normal => "NormalMap",
-            Channel::Emission => "EmissiveColor",
-            Channel::Occlusion => "AmbientFactor",
-        };
-        let alpha = *channel == Channel::Opacity && map.pick == Pick::Alpha;
-        if map.invert || !(map.pick == Pick::Color || alpha) {
-            notes.push(format!("a texture of \"{}\" holds several values in one image, which FBX can't say: check it in the other program", m.name));
-        }
-        if let Some((video, file)) = images.get(map.texture) {
-            let texture = write_texture(map, file, out);
-            out.link(*video, texture, None);
-            out.link(texture, id, Some(drives));
-        }
-    }
-    id
-}
-
-fn write_texture(map: &Map, file: &str, out: &mut Objects) -> i64 {
-    // The file places the texture on the coordinates, so its size is one over the repeats.
-    let size = map.scale.map(|s| if s == 0.0 { 1.0 } else { 1.0 / s });
-    let list = vec![
-        p("CurrentTextureBlendMode", "enum", "", "", [0i64.into()]),
-        p("UVSet", "KString", "", "", [map.uv.as_deref().unwrap_or("default").into()]),
-        p("UseMaterial", "bool", "", "", [1i64.into()]),
-        vector("Translation", "Vector", [map.offset[0], map.offset[1], 0.0]),
-        vector("Rotation", "Vector", [0.0, 0.0, map.turn.to_degrees()]),
-        vector("Scaling", "Vector", [size[0], size[1], 1.0]),
-    ];
-    let title = |label: &str| Value::Text(format!("{file}\0\u{1}{label}").into_bytes());
-    let body = vec![
-        one("Type", "TextureVideoClip"),
-        one("Version", 202),
-        one("TextureName", title("Texture")),
-        settings(list),
-        one("Media", title("Video")),
-        one("FileName", file),
-        one("RelativeFilename", file),
-        el("ModelUVTranslation", vec![map.offset[0].into(), map.offset[1].into()]),
-        el("ModelUVScaling", vec![size[0].into(), size[1].into()]),
-        one("Texture_Alpha_Source", if map.pick == Pick::Alpha { "Alpha_Black" } else { "None" }),
-        el("Cropping", vec![0i64.into(); 4]),
-    ];
-    out.add("Texture", "Texture", file, "", body)
 }

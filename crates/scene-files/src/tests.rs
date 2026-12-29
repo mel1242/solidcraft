@@ -211,8 +211,8 @@ fn a_skewed_object_keeps_its_shape_at_the_top() {
     scene.nodes[1].local = Trs { rotation: [0.9, 0.0, 0.0, 0.4], scale: [1.0, 2.0, 1.0], ..Trs::IDENTITY }.matrix().unwrap();
     scene.nodes[1].local = affine::concat(&scene.nodes[1].local, &scene.nodes[0].local);
     let world = scene.worlds()[1];
-    let (flat, baked) = scene.clone().without_shear().unwrap();
-    assert_eq!(baked, ["Top"]);
+    let (flat, notes) = scene.clone().without_shear("FBX");
+    assert!(notes.len() == 1 && notes[0].starts_with("\"Top\" is skewed, which FBX"), "{notes:?}");
     assert_eq!(flat.nodes[1].parent, None);
     let shape = &flat.meshes[flat.nodes[1].mesh.unwrap()];
     for (p, q) in shape.points.iter().zip(&scene.meshes[1].points) {
@@ -240,7 +240,7 @@ fn a_scene_that_is_not_whole_is_refused() {
         let mut scene = sample();
         spoil(&mut scene);
         assert!(scene.check().is_err(), "{what}");
-        assert!(fbx::write(&scene).is_err() && blend::write(&scene).is_err(), "{what}");
+        assert!(fbx::write(&scene, &fbx::Options::default()).is_err() && blend::write(&scene).is_err(), "{what}");
     }
     sample().check().unwrap();
 }

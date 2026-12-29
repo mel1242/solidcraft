@@ -1,5 +1,4 @@
-//! A [`Scene`] as a Blender document in the layout of 4.2, the oldest long-term release still
-//! kept up, which every later one opens too.
+//! A [`Scene`] as a Blender document of 4.5 LTS, which every later one opens too.
 //!
 //! The file carries its own layouts (SDNA), so it holds only the fields it fills; Blender gives the
 //! rest their defaults as it does for any older file. No startup scene, script or part of the
@@ -8,15 +7,19 @@
 use std::collections::{BTreeMap, HashMap};
 
 use cad_geom::polygon_normals;
-use cad_geom::trs::{self, matrix_turns_xyz, quaternion_matrix};
+use cad_geom::trs::{matrix_turns_xyz, quaternion_matrix};
 use solidcraft_color::srgb;
 
 use super::bad;
-use crate::scene::{Names, file_name};
+use crate::frame::Frame;
+use crate::scene::{Names, cut, file_name};
 use crate::{Channel, Error, Map, Material, Mesh, Pick, Result, Scene};
 
 /// Lists of the scene's own data the file names by kind.
 const POINT_FIELDS: usize = 53;
+
+/// The longest name of an object, material or anything else in the file, in bytes.
+const LONGEST_NAME: usize = 63;
 
 type Fields = &'static [(&'static str, &'static str)];
 
@@ -201,9 +204,29 @@ const LAYOUTS: &[(&str, Fields)] = &[
         &[("float", "vgroup_weight"), ("float", "doublimit"), ("char", "selectmode"), ("char", "_pad[3]"), ("int", "uvcalc_iterations")],
     ),
     (
+        "RenderData",
+        &[
+            ("int", "sfra"),
+            ("int", "efra"),
+            ("int", "cfra"),
+            ("short", "size"),
+            ("short", "frs_sec"),
+            ("int", "xsch"),
+            ("int", "ysch"),
+            ("float", "xasp"),
+            ("float", "yasp"),
+            ("float", "frs_sec_base"),
+            ("float", "framelen"),
+            ("int", "images"),
+            ("int", "framapto"),
+            ("char", "engine[32]"),
+        ],
+    ),
+    (
         "Scene",
         &[
             ("ID", "id"),
+            ("RenderData", "r"),
             ("UnitSettings", "unit"),
             ("ListBase", "view_layers"),
             ("Collection", "*master_collection"),
@@ -521,11 +544,7 @@ impl<'s> Record<'s> {
     /// A text, cut at a letter so that its end mark fits.
     fn text(&mut self, field: &str, text: &str) -> Result<()> {
         let size = self.schema.layout(self.name)?.offsets.get(field).map_or(0, |f| f.1);
-        let mut end = text.len().min(size.saturating_sub(1));
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        self.set(field, text.get(..end).unwrap_or_default().as_bytes())
+        self.set(field, cut(text, size.saturating_sub(1)).as_bytes())
     }
 
     fn list(&mut self, field: &str, items: &[u64]) -> Result<()> {
@@ -630,16 +649,14 @@ impl<'s> Writer<'s> {
 pub fn write(scene: &Scene) -> Result<(Vec<u8>, Vec<String>)> {
     scene.check()?;
     // Metres, Blender's own unit; its axes are the scene's.
-    let (scene, baked) = scene.clone().in_frame(&trs::scale_matrix([0.001; 3]))?.without_shear()?;
-    let mut notes: Vec<String> =
-        baked.iter().map(|n| format!("\"{n}\" is skewed, which Blender can't place: it is written at the top with its shape as seen")).collect();
+    let (scene, mut notes) = scene.clone().in_frame(&Frame::BLENDER.from_scene())?.without_shear("Blender");
     let schema = Schema::new()?;
-    let mut w = Writer { schema: &schema, out: b"BLENDER-v402".to_vec(), next: 0x1000 };
-    let mut names = Names::default();
+    let mut w = Writer { schema: &schema, out: b"BLENDER-v405".to_vec(), next: 0x1000 };
+    let mut names = Names::up_to(LONGEST_NAME);
     let images = scene.textures.iter().enumerate().map(|(at, _)| write_image(&mut w, &scene, at)).collect::<Result<Vec<_>>>()?;
     let materials =
         scene.materials.iter().map(|m| write_material(&mut w, m, &names.unique(&m.name, "Material"), &images)).collect::<Result<Vec<_>>>()?;
-    let mut names = Names::default();
+    let mut names = Names::up_to(LONGEST_NAME);
     let mut meshes = Vec::with_capacity(scene.meshes.len());
     let mut mesh_slots: Vec<Vec<u64>> = Vec::with_capacity(scene.meshes.len());
     for (at, mesh) in scene.meshes.iter().enumerate() {
@@ -649,7 +666,7 @@ pub fn write(scene: &Scene) -> Result<(Vec<u8>, Vec<String>)> {
         meshes.push(write_mesh(&mut w, mesh, &names.unique(&mesh.name, "Mesh"), &slots)?);
         mesh_slots.push(slots);
     }
-    let mut names = Names::default();
+    let mut names = Names::up_to(LONGEST_NAME);
     let objects = w.addresses(scene.nodes.len());
     for (node, &at) in scene.nodes.iter().zip(&objects) {
         let mut d = Datablock { data: Vec::new() };
@@ -702,11 +719,26 @@ pub fn write(scene: &Scene) -> Result<(Vec<u8>, Vec<String>)> {
     Ok((end, notes))
 }
 
+/// The render settings of a new scene in 4.5: without them a render has no size.
+fn render_settings(schema: &Schema) -> Result<Record<'_>> {
+    let mut render = Record::new(schema, "RenderData")?;
+    for (name, value) in [("sfra", 1), ("efra", 250), ("cfra", 1), ("xsch", 1920), ("ysch", 1080), ("images", 100), ("framapto", 100)] {
+        render.int(name, value)?;
+    }
+    render.short("size", 100)?;
+    render.short("frs_sec", 24)?;
+    for name in ["xasp", "yasp", "frs_sec_base", "framelen"] {
+        render.floats(name, &[1.0])?;
+    }
+    render.set("engine", b"BLENDER_EEVEE_NEXT")?;
+    Ok(render)
+}
+
 /// The collections, the scene and what the file opens on.
 fn write_scene(w: &mut Writer<'_>, scene: &Scene, objects: &[u64]) -> Result<()> {
     let schema = w.schema;
     let layers = w.addresses(scene.layers.len());
-    let mut names = Names::default();
+    let mut names = Names::up_to(LONGEST_NAME);
     let fill = |w: &mut Writer<'_>, c: &mut Record<'_>, d: &mut Datablock, members: &[u64], children: &[u64]| -> Result<()> {
         for (field, layout, points, items) in
             [("gobject", "CollectionObject", "ob", members), ("children", "CollectionChild", "collection", children)]
@@ -770,14 +802,17 @@ fn write_scene(w: &mut Writer<'_>, scene: &Scene, objects: &[u64]) -> Result<()>
     let mut unit = Record::new(schema, "UnitSettings")?;
     unit.floats("scale_length", &[1.0])?;
     unit.byte("system", 1)?;
+    // Sizes are shown in millimetres.
+    unit.byte("length_unit", 6)?;
     s.set("unit", &unit.bytes)?;
+    s.set("r", &render_settings(schema)?.bytes)?;
     s.list("view_layers", &[layer_at])?;
     s.ptr("master_collection", master_at)?;
     s.ptr("toolsettings", tools_at)?;
     w.put(b"SC\0\0", scene_at, &s, d)?;
     let mut global = Record::new(schema, "FileGlobal")?;
-    global.set("subvstr", b"  66")?;
-    global.short("subversion", 66)?;
+    // The first 4.5, so that every one of them brings the file up to its own.
+    global.set("subvstr", b"   0")?;
     global.short("minversion", 306)?;
     global.short("minsubversion", 13)?;
     global.ptr("curscene", scene_at)?;
@@ -900,8 +935,12 @@ fn write_mesh(w: &mut Writer<'_>, mesh: &Mesh, name: &str, slots: &[u64]) -> Res
         (int_kind, ".corner_vert".to_string(), ints(mesh.corners.iter().copied())),
         (int_kind, ".corner_edge".to_string(), ints(sides.iter().filter_map(|s| edges.get(s).copied()))),
     ];
+    if !mesh.normals.is_empty() {
+        // The normals themselves, which 4.5 shows as they are.
+        by_corner.push((vector_kind, "custom_normal".into(), floats(mesh.normals.iter().flatten().copied())));
+    }
     // A layer's name is its own in the mesh.
-    let mut names = Names::default();
+    let mut names = Names::up_to(LONGEST_NAME);
     by_corner.extend(mesh.uvs.iter().map(|l| (pair_kind, names.unique(&l.name, "UVMap"), floats(l.coords.iter().flatten().copied()))));
     let colors: Vec<(i32, String, Vec<u8>)> = mesh
         .colors
@@ -960,7 +999,7 @@ fn write_keys(w: &mut Writer<'_>, mesh: &Mesh, mesh_at: u64, at: u64) -> Result<
     let schema = w.schema;
     let mut d = Datablock { data: Vec::new() };
     let blocks = w.addresses(mesh.keys.len() + 1);
-    let mut names = Names::default();
+    let mut names = Names::up_to(LONGEST_NAME);
     let basis = crate::ShapeKey { name: "Basis".into(), ..Default::default() };
     for (i, (key, &place)) in std::iter::once(&basis).chain(&mesh.keys).zip(&blocks).enumerate() {
         let mut points = mesh.points.clone();
@@ -1229,6 +1268,7 @@ fn write_material(w: &mut Writer<'_>, m: &Material, name: &str, images: &[u64]) 
             ("Roughness", Held::Number(m.roughness)),
             ("IOR", Held::Number(m.ior)),
             ("Alpha", Held::Number(m.opacity)),
+            ("Transmission Weight", Held::Number(m.transmission)),
             ("Normal", Held::Vector([0.0; 3])),
             ("Specular IOR Level", Held::Number(0.5)),
             ("Emission Color", Held::Color(light)),

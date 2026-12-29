@@ -149,7 +149,7 @@ impl Element {
 struct Reader<'a> {
     bytes: &'a [u8],
     at: usize,
-    /// Element headers are 64-bit from version 7500.
+    /// Element headers are 64-bit ([`WIDE`]).
     wide: bool,
     elements: usize,
     /// Bytes arrays may still expand to.
@@ -273,7 +273,7 @@ pub(super) fn read(bytes: &[u8]) -> Result<(u32, Element)> {
     if version < 7000 {
         return Err(old(version));
     }
-    r.wide = version >= 7500;
+    r.wide = version >= WIDE;
     let children = r.list(bytes.len(), 0)?;
     Ok((version, Element { children, ..Default::default() }))
 }
@@ -333,13 +333,19 @@ fn write_value(out: &mut Vec<u8>, value: &Value) -> Result<()> {
     Ok(())
 }
 
-/// An empty element header: it ends a list.
-const END: [u8; 13] = [0; 13];
+/// The version from which an element's header counts in 64 bits.
+const WIDE: u32 = 7500;
 
-fn write_element(out: &mut Vec<u8>, element: &Element) -> Result<()> {
+/// The size of an element's header before its name: three counts, and the name's length. An empty
+/// header ends a list.
+const fn header(wide: bool) -> usize {
+    if wide { 25 } else { 13 }
+}
+
+fn write_element(out: &mut Vec<u8>, element: &Element, wide: bool) -> Result<()> {
     let start = out.len();
-    let place = |n: usize| u32::try_from(n).map_err(|_| Error::Limit("the FBX file would be over 4 GB".into()));
-    out.extend([0; 12]);
+    out.resize(start + header(wide) - 1, 0);
+    let counts = out.len();
     out.push(u8::try_from(element.name.len()).map_err(|_| Error::Invalid("an FBX element's name is too long".into()))?);
     out.extend(element.name.as_bytes());
     let values = out.len();
@@ -348,33 +354,39 @@ fn write_element(out: &mut Vec<u8>, element: &Element) -> Result<()> {
     }
     let length = out.len() - values;
     for child in &element.children {
-        write_element(out, child)?;
+        write_element(out, child, wide)?;
     }
     if !element.children.is_empty() || element.values.is_empty() {
-        out.extend(END);
+        out.resize(out.len() + header(wide), 0);
     }
-    let head = [place(out.len())?, place(element.values.len())?, place(length)?];
-    if let Some(slot) = out.get_mut(start..start + 12) {
-        slot.copy_from_slice(head.map(u32::to_le_bytes).as_flattened());
+    let head = [out.len(), element.values.len(), length].map(|n| n as u64);
+    if !wide && head.iter().any(|&n| u32::try_from(n).is_err()) {
+        return Err(Error::Limit("the FBX file would be over 4 GB".into()));
+    }
+    let size = if wide { 8 } else { 4 };
+    if let Some(slot) = out.get_mut(start..counts) {
+        for (slot, count) in slot.chunks_exact_mut(size).zip(head) {
+            slot.copy_from_slice(count.to_le_bytes().get(..size).unwrap_or_default());
+        }
     }
     Ok(())
 }
 
-/// A binary file of version 7.4 with these top elements.
-pub(super) fn write(top: &[Element]) -> Result<Vec<u8>> {
-    const VERSION: u32 = 7400;
+/// A binary file of this version with these top elements.
+pub(super) fn write(version: u32, top: &[Element]) -> Result<Vec<u8>> {
+    let wide = version >= WIDE;
     let mut out = MAGIC.to_vec();
     out.extend([0x1a, 0]);
-    out.extend(VERSION.to_le_bytes());
+    out.extend(version.to_le_bytes());
     for element in top {
-        write_element(&mut out, element)?;
+        write_element(&mut out, element, wide)?;
     }
-    out.extend(END);
+    out.resize(out.len() + header(wide), 0);
     out.extend(FOOTER_ID);
     out.extend([0; 4]);
     // To the next multiple of 16, a whole 16 when it is on one.
     out.resize(out.len() + 16 - out.len() % 16, 0);
-    out.extend(VERSION.to_le_bytes());
+    out.extend(version.to_le_bytes());
     out.extend([0; 120]);
     out.extend(FOOTER_MAGIC);
     Ok(out)

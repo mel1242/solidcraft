@@ -628,6 +628,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "effort": {"type": "number", "description": "urdf: effort limit for joints with none saved, N or N m (default 1000)"},
                     "velocity": {"type": "number", "description": "urdf: velocity limit for joints with none saved, m/s or rad/s (default 10)"},
                     "hierarchy": {"type": "boolean", "description": "glb, fbx, blend, unitypackage and unity-project: false writes every body flat under the root in world coordinates, as SolidCraft 0.40 did (default true: a named node per occurrence)"},
+                    "fbx_preset": {"type": "string", "enum": ["blender", "unity"], "description": "fbx: the program the file is for, Blender 4.5 LTS or Unity 2022.3 LTS: its axes, metres and FBX version (default: neither)"},
+                    "fbx_custom": {"type": "boolean", "description": "fbx, with fbx_preset: true writes a custom FBX, which the program reads all of: names and materials as it takes them, hidden bodies hidden, and the sketches and pictures the view shows; what no FBX file holds is in warnings (default false)"},
                     "unity_version": {"type": "string", "enum": ["2022.3", "6000.0"], "description": "unity-project: the Unity version it opens in (default 2022.3)"},
                     "unity_pipeline": {"type": "string", "enum": ["built-in", "universal"], "description": "unitypackage: the render pipeline its materials are for (default built-in)"},
                     "instance_suffix": {"type": "boolean", "description": "step: false omits the :1, :2 occurrence index suffix on exported STEP assembly occurrence names to preserve clean base names (default true: keep :n suffixes)"},

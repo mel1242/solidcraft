@@ -109,6 +109,7 @@ pub mod plate_layout;
 pub mod plate_samples;
 pub mod polygon_normals;
 pub mod polygon_shell;
+pub mod polygon_tube;
 pub mod polyline;
 pub mod process_spread;
 pub mod profile;

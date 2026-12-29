@@ -310,6 +310,7 @@ file.gpg_keys                     GnuPG key listing: tested in crates/engine/src
 file.import                       opens a file through an importer plugin: tested in crates/engine/src/plugin/tests.rs
 file.import_cache_clear           clears a cache of imported files
 file.insert_gerber                board import, tested in crates/engine/src/cmd/board_import_tests.rs
+file.insert_unity                 models of a Unity package or project as mesh bodies: tested in crates/engine/src/cmd/unity_files_tests.rs
 file.locks                        lists a folder's design lock files and deletes the stale ones: tested in crates/engine/tests/unit/schema/file_locks_tests.rs
 file.move                        file operations: tested in crates/engine/src/cmd/file_library.rs tests
 file.open_in_easyprint            hands the file to another program
@@ -324,6 +325,7 @@ file.send_to_slicer               hands the file to a slicer
 file.slicers                      a listing of slicers
 file.stl_to_step                  converts an STL file to STEP without touching the open design: tested in crates/engine/src/cmd/file.rs tests
 file.trash                       file guards and isolated trash: tested in crates/engine/src/cmd/file_library.rs tests
+file.unity_contents               a listing of a Unity package or project: tested in crates/engine/src/cmd/unity_files_tests.rs
 file.verify                       signature checks: tested in crates/io/src/design/provenance.rs and the engine/UI signature tests
 file.verify_export                checks a drawing export's provenance stamp against the design: tested in crates/engine/src/cmd/drawing_export_tests.rs
 form.blend.export                  Forms interchange: blender_surface_export_evaluates_refinement_matching_profiles_and_staged_forms_without_finishing in crates/engine/src/cmd/forms_prototype.rs

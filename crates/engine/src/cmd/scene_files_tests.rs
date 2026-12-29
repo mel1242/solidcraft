@@ -156,6 +156,65 @@ fn a_design_is_written_as_fbx_blender_and_unity_files() {
     }
 }
 
+/// A custom FBX holds what the design shows beside its bodies, and says what it can't hold.
+#[test]
+fn a_custom_fbx_has_the_folders_hidden_bodies_sketches_and_pictures() {
+    let dir = Folder::new("custom");
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"width": 20, "length": 10, "height": 5, "name": "Plate"})).unwrap();
+    s.execute("solid.cylinder", &json!({"base": [40, 0, 0], "radius": 5, "height": 30, "operation": "new", "name": "Pin"})).unwrap();
+    let names: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    let [plate, pin] = names.as_slice() else { panic!("{names:?}") };
+    s.execute("browser.group", &json!({"folder": "bodies", "name": "Fasteners", "items": [pin]})).unwrap();
+    s.execute("browser.visibility", &json!({"visible": false, "items": [pin]})).unwrap();
+    let image = dir.file("dot.png");
+    std::fs::write(&image, crate::drawing_pictures::tests::png(4, 2)).unwrap();
+    s.execute("canvas.decal", &json!({"path": image, "face": [5, 10, 5], "width": 4, "name": "Label"})).unwrap();
+    s.execute("sketch.create", &json!({"plane": "XY", "name": "Path"})).unwrap();
+    s.execute("sketch.line", &json!({"points": [[0, 50], [30, 50]]})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+
+    let path = dir.file("d.fbx");
+    let export = |s: &mut Session, extra: Value| {
+        let mut params = extra;
+        params["path"] = json!(path);
+        s.execute("file.export", &params)
+    };
+    for program in ["blender", "unity"] {
+        let plain = export(&mut s, json!({"fbx_preset": program})).unwrap();
+        assert!(plain.get("warnings").is_none(), "{plain}");
+        let read = |path: &str| fbx::read(&std::fs::read(path).unwrap(), fbx::Axes::File, &mut |name| Err(name.to_string())).unwrap();
+        let shapes = |scene: &Scene| scene.nodes.iter().filter(|n| n.mesh.is_some()).map(|n| (n.name.clone(), n.visible)).collect::<Vec<_>>();
+        assert_eq!(shapes(&read(&path)), [(plate.clone(), true), (pin.clone(), true)]);
+
+        let reply = export(&mut s, json!({"fbx_preset": program, "fbx_custom": true})).unwrap();
+        let scene = read(&path);
+        let sheets = shapes(&scene);
+        for wanted in [(plate.as_str(), true), (pin, false), ("Path", true), ("Label", true)] {
+            assert!(sheets.iter().any(|(name, shown)| (name.as_str(), *shown) == wanted), "{program}: {wanted:?} is not in {sheets:?}");
+        }
+        assert_eq!(sheets.len(), 4);
+        let parent = scene.nodes.iter().find(|n| n.name == *pin).and_then(|n| n.parent).unwrap();
+        assert_eq!(scene.nodes[parent].name, "Fasteners");
+        let label = scene.nodes.iter().find(|n| n.name == "Label").and_then(|n| n.mesh).unwrap();
+        assert_eq!(scene.meshes[label].uvs.len(), 1);
+        assert_eq!(scene.textures.len(), 1, "the picture is in the file");
+        let warnings = reply["warnings"].to_string();
+        assert!(warnings.contains("Path") && warnings.contains("tubes"), "{warnings}");
+        // Chosen bodies come alone.
+        export(&mut s, json!({"fbx_preset": program, "fbx_custom": true, "bodies": [plate]})).unwrap();
+        assert_eq!(shapes(&read(&path)).len(), 1);
+    }
+    for (bad, said) in [
+        (json!({"fbx_custom": true}), "fbx_preset"),
+        (json!({"fbx_preset": "maya"}), "blender or unity"),
+        (json!({"fbx_preset": "unity", "fbx_custom": "yes"}), "true or false"),
+    ] {
+        let error = export(&mut s, bad).unwrap_err().to_string();
+        assert!(error.contains(said), "{error}");
+    }
+}
+
 fn walk(folder: &std::path::Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(folder).unwrap().flatten() {
@@ -171,7 +230,7 @@ fn walk(folder: &std::path::Path) -> Vec<PathBuf> {
 fn a_conversion_keeps_shape_keys_images_and_materials() {
     let dir = Folder::new("convert");
     let source = dir.file("cube.fbx");
-    std::fs::write(&source, fbx::write(&cube()).unwrap().0).unwrap();
+    std::fs::write(&source, fbx::write(&cube(), &fbx::Options::default()).unwrap().0).unwrap();
     let mut s = Session::default();
     s.execute("solid.box", &json!({"width": 5, "length": 5, "height": 5})).unwrap();
     let (revision, before) = (s.revision, measured(&mut s));
@@ -227,7 +286,7 @@ fn a_conversion_reaches_the_formats_a_printer_takes_and_starts_from_any_file() {
 fn a_conversion_refuses_what_it_cannot_do_and_writes_nothing() {
     let dir = Folder::new("refused");
     let source = dir.file("cube.fbx");
-    std::fs::write(&source, fbx::write(&cube()).unwrap().0).unwrap();
+    std::fs::write(&source, fbx::write(&cube(), &fbx::Options::default()).unwrap().0).unwrap();
     std::fs::write(dir.file("taken.blend"), b"mine").unwrap();
     std::fs::write(dir.file("taken.stl"), b"mine").unwrap();
     let mut s = Session::default();

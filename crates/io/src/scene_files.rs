@@ -5,25 +5,26 @@
 //! [`Scene`]s. A design has no place for texture coordinates, images or shape keys, so an import
 //! says what it leaves out; [`convert`] keeps them, as no design is made on the way.
 
-use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use cad_geom::affine;
 use cad_geom::polygon_shell::{group_areas, is_closed};
+use cad_geom::polygon_tube::tube;
 use cad_values::Vec3;
 use solidcraft_doc::{Document, ModelState};
-use solidcraft_scene_files::unity::{self, Project};
-use solidcraft_scene_files::{Material, Mesh, Node, Split, blend, fbx, glb, obj};
+use solidcraft_scene_files::unity;
+use solidcraft_scene_files::{Channel, Map, Material, Mesh, Node, Pick, Split, Texture, UvLayer, blend, fbx, glb, obj};
 
 pub use solidcraft_scene_files::Scene;
-pub use solidcraft_scene_files::unity::{Editor, Options as UnityOptions, Pipeline};
+pub use solidcraft_scene_files::fbx::{Options as FbxOptions, Target as FbxTarget};
+pub use solidcraft_scene_files::unity::{AssetKind, Editor, Model as UnityModel, Options as UnityOptions, Pipeline};
+pub use unity_files::{UnityFiles, is_unity_path, is_unity_project};
 
 use crate::glb::{GlbBody, GlbMaterial, GlbNode, GlbOptions};
-use crate::{GltfImport, IoError, Loader, Result, limits, safe_zip, vfs};
+use crate::urdf::DECAL_LIFT_MM;
+use crate::{GltfImport, IoError, Loader, Result, safe_zip};
 
-/// Most files looked through in a Unity project's folder.
-const MAX_PROJECT_FILES: usize = 400_000;
-/// A Unity project's folder, by the folders in it.
-const PROJECT_FOLDERS: [&str; 2] = ["Assets", "ProjectSettings"];
+mod unity_files;
 
 /// A kind of scene file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,29 +64,6 @@ impl SceneFormat {
     pub fn is_read(self) -> bool {
         !matches!(self, Self::Glb | Self::Obj)
     }
-
-    /// Whether [`write`] writes it.
-    pub fn is_written(self) -> bool {
-        self != Self::UnityAsset
-    }
-
-    /// The program or standard it is of, for messages.
-    fn name(self) -> &'static str {
-        match self {
-            Self::Fbx => "FBX",
-            Self::Blender => "Blender",
-            Self::UnityPackage => "Unity package",
-            Self::UnityAsset => "Unity",
-            Self::UnityProject => "Unity project",
-            Self::Glb => "GLB",
-            Self::Obj => "OBJ",
-        }
-    }
-}
-
-/// Whether `path` is the folder of a Unity project.
-pub fn is_unity_project(path: &str) -> bool {
-    PROJECT_FOLDERS.iter().all(|f| vfs::check(path).is_ok() && Path::new(path).join(f).is_dir())
 }
 
 /// Reads a scene file. `path` is where it is, for a prefab or scene, which needs the project it is
@@ -101,89 +79,13 @@ pub fn read(bytes: &[u8], path: &str, asset: Option<&str>, load: Loader<'_>) -> 
     let mut scene = match format {
         SceneFormat::Fbx => fbx::read(bytes, fbx::Axes::File, load)?,
         SceneFormat::Blender => blend::read(bytes, load)?,
-        SceneFormat::UnityPackage => unity::read_package(bytes, asset)?,
-        SceneFormat::UnityProject => read_zip(bytes, asset)?,
-        _ => return read_unity_asset(path),
+        SceneFormat::UnityAsset => UnityFiles::around(path)?.read(None)?,
+        _ => UnityFiles::packed(bytes, format, path)?.read(asset)?,
     };
     if scene.name.trim().is_empty() {
         scene.name = crate::mesh_stem(path);
     }
     Ok(scene)
-}
-
-/// Reads the Unity project in `folder`, or only its asset `asset`.
-///
-/// # Errors
-/// `folder` is no Unity project, or why what it shows can't be read.
-pub fn read_unity_project(folder: &str, asset: Option<&str>) -> Result<Scene> {
-    vfs::check(folder).map_err(|e| IoError::Invalid(vfs::named(folder, &e)))?;
-    let root = PathBuf::from(folder);
-    let files = project_files(&root)?;
-    let mut load = |name: &str| limits::read(&root.join(name).to_string_lossy(), limits::Kind::Step).map_err(|e| e.to_string());
-    let mut scene = Project::open(&files, &mut load)?.read(asset)?;
-    if scene.name.is_empty() {
-        scene.name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    }
-    Ok(scene)
-}
-
-/// A `.unity` or `.prefab` file with the project it is in.
-fn read_unity_asset(path: &str) -> Result<Scene> {
-    let full = Path::new(path);
-    let root = full.ancestors().skip(1).find(|f| f.join("Assets").is_dir());
-    let Some(root) = root else {
-        return Err(IoError::Invalid(
-            "a Unity scene or prefab only names the models it shows: open it where it is in its Unity project (the folder with Assets in it), or export it from Unity as a package".into(),
-        ));
-    };
-    let inside = full.strip_prefix(root).map_err(|e| IoError::Invalid(e.to_string()))?;
-    read_unity_project(&root.to_string_lossy(), Some(&inside.to_string_lossy().replace('\\', "/")))
-}
-
-/// The files of a project's own folders, by path from it with `/`: not the ones Unity makes from
-/// them (`Library`, `Temp`), which are many.
-fn project_files(root: &Path) -> Result<Vec<String>> {
-    let mut files = Vec::new();
-    let mut folders: Vec<PathBuf> = ["Assets", "Packages", "ProjectSettings"].iter().map(|f| root.join(f)).filter(|f| f.is_dir()).collect();
-    if folders.is_empty() {
-        return Err(IoError::Invalid("this is not the folder of a Unity project: it has no Assets folder".into()));
-    }
-    while let Some(folder) = folders.pop() {
-        let Ok(entries) = std::fs::read_dir(&folder) else { continue };
-        for entry in entries.flatten() {
-            let Ok(kind) = entry.file_type() else { continue };
-            // A link may lead anywhere, itself included.
-            if kind.is_dir() {
-                folders.push(entry.path());
-            } else if kind.is_file()
-                && let Ok(inside) = entry.path().strip_prefix(root)
-            {
-                files.push(inside.to_string_lossy().replace('\\', "/"));
-            }
-            if files.len() + folders.len() > MAX_PROJECT_FILES {
-                return Err(IoError::Invalid(format!("the Unity project has more than {MAX_PROJECT_FILES} files")));
-            }
-        }
-    }
-    files.sort_unstable();
-    Ok(files)
-}
-
-fn read_zip(bytes: &[u8], asset: Option<&str>) -> Result<Scene> {
-    let most = limits::Kind::Step.limit();
-    let zip =
-        safe_zip::read(bytes, safe_zip::Limits { max_entries: MAX_PROJECT_FILES, max_entry_bytes: most, max_total_bytes: most.saturating_mul(4) })
-            .map_err(|e| IoError::Invalid(e.to_string()))?;
-    // The project may be in a folder of the archive.
-    let inside = zip.iter().find_map(|f| f.path.find("Assets/").filter(|at| *at == 0 || f.path.as_bytes().get(at - 1) == Some(&b'/')));
-    let Some(at) = inside else {
-        return Err(IoError::Invalid("this .zip holds no Unity project: it has no Assets folder".into()));
-    };
-    let files: HashMap<&str, &[u8]> = zip.iter().filter_map(|f| Some((f.path.get(at..)?, f.bytes.as_slice()))).collect();
-    let mut list: Vec<String> = files.keys().map(|f| f.to_string()).collect();
-    list.sort_unstable();
-    let mut load = |name: &str| files.get(name).map(|b| b.to_vec()).ok_or_else(|| format!("{name} is not in the .zip"));
-    Ok(Project::open(&list, &mut load)?.read(asset)?)
 }
 
 /// Cuts a polygon into triangles, as the other mesh readers do.
@@ -231,6 +133,8 @@ pub fn import(mut scene: Scene, file: &str) -> Result<GltfImport> {
     }
     for material in &mut scene.materials {
         material.maps.clear();
+        // A look has an opacity, and no share of light it bends.
+        (material.opacity, material.transmission) = (material.faded(), 0.0);
     }
     let whole = keep_whole(&mut scene);
     if whole > 0 {
@@ -242,7 +146,7 @@ pub fn import(mut scene: Scene, file: &str) -> Result<GltfImport> {
         return Err(IoError::Invalid(format!("{file}: it shows no mesh{}", left.first().map(|n| format!(" ({n})")).unwrap_or_default())));
     }
     // Through the glTF reader, which makes components of placed, shared and scaled objects.
-    let (bytes, _) = glb::write_with(&scene, SPLIT, glb::Up::Z)?;
+    let (bytes, _) = glb::write(&scene, SPLIT, glb::Up::Z)?;
     let mut import = crate::read_gltf(&bytes, file, &mut |name| Err(name.to_string()))?;
     import.feature.warnings.extend(left);
     Ok(import)
@@ -274,6 +178,7 @@ fn keep_whole(scene: &mut Scene) -> usize {
 /// How a scene is written.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WriteOptions {
+    pub fbx: FbxOptions,
     pub unity: UnityOptions,
 }
 
@@ -285,14 +190,14 @@ pub struct WriteOptions {
 pub fn write(scene: &Scene, format: SceneFormat, name: &str, options: &WriteOptions) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>)> {
     let one = |(bytes, notes): (Vec<u8>, Vec<String>), extension: &str| (vec![(format!("{name}.{extension}"), bytes)], notes);
     Ok(match format {
-        SceneFormat::Fbx => one(fbx::write(scene)?, "fbx"),
+        SceneFormat::Fbx => one(fbx::write(scene, &options.fbx)?, "fbx"),
         SceneFormat::Blender => one(blend::write(scene)?, "blend"),
         SceneFormat::UnityPackage => one(unity::write_package(scene, &options.unity)?, "unitypackage"),
         SceneFormat::UnityProject => unity::write_project(scene, &options.unity)?,
-        SceneFormat::Glb => one(glb::write_with(scene, SPLIT, glb::Up::Y)?, "glb"),
+        SceneFormat::Glb => one(glb::write(scene, SPLIT, glb::Up::Y)?, "glb"),
         SceneFormat::Obj => obj::write(scene, name)?,
         SceneFormat::UnityAsset => {
-            return Err(IoError::Format(format!("{} (a prefab is written in a .unitypackage or a Unity project)", format.name())));
+            return Err(IoError::Format("a Unity scene or prefab (one is written in a .unitypackage or a Unity project)".into()));
         }
     })
 }
@@ -307,55 +212,216 @@ pub fn zipped(files: &[(String, Vec<u8>)], name: &str) -> Result<Vec<u8>> {
     safe_zip::write(&list).map_err(|e| IoError::Invalid(e.to_string()))
 }
 
+/// A sketch the view shows: its curves as the points they are drawn through, in the world.
+#[derive(Clone, Debug)]
+pub struct DrawnSketch {
+    pub name: String,
+    pub curves: Vec<Vec<[f64; 3]>>,
+}
+
+/// An image shown on the model: its corners from the lower left, anticlockwise, in a component's
+/// frame, and each placement of that component it shows at.
+#[derive(Clone, Debug)]
+pub struct Picture {
+    pub name: String,
+    pub corners: [[f64; 3]; 4],
+    pub places: Vec<solidcraft_doc::Mat>,
+    pub image: Vec<u8>,
+}
+
+/// What a design shows beside its bodies as a GLB export has them, for a scene that holds all of
+/// it.
+#[derive(Clone, Debug, Default)]
+pub struct Shown {
+    /// The bodies the view hides, by their names in the world: they are written hidden.
+    pub hidden: BTreeSet<String>,
+    pub sketches: Vec<DrawnSketch>,
+    pub pictures: Vec<Picture>,
+}
+
 /// The bodies of a design as a scene, as a GLB export has them: each occurrence an object that
 /// holds its component's bodies, each body with the looks the design shows. `world` is the model
-/// placed, as for [`crate::export_glb`].
+/// placed, as for [`crate::export_glb`]. With `shown` the scene has the rest of what the design
+/// shows too, and the folders of the bodies as objects.
 ///
 /// # Errors
 /// There is nothing to export, or the bodies' meshes are over the size limits.
-pub fn from_design(doc: &Document, model: &ModelState, world: &ModelState, bodies: &[String], name: &str, options: &GlbOptions) -> Result<Scene> {
-    let (tree, bodies, materials) = crate::glb::design_parts(doc, model, world, bodies, options)?;
-    let scene = scene_of(name, &tree, bodies, &materials)?;
-    scene.check()?;
-    Ok(scene)
+pub fn from_design(
+    doc: &Document,
+    model: &ModelState,
+    world: &ModelState,
+    bodies: &[String],
+    name: &str,
+    options: &GlbOptions,
+    shown: Option<&Shown>,
+) -> Result<Scene> {
+    let (tree, parts, materials) = crate::glb::design_parts(doc, model, world, bodies, options)?;
+    // The parts are the chosen bodies, in the model's order.
+    let placed = crate::selected(world, bodies)?;
+    let mut builder = Builder::new(name, &tree, &materials);
+    for (part, body) in parts.into_iter().zip(placed) {
+        let folder = if shown.is_some() { doc.model_body_folder(body) } else { None };
+        let parent = builder.folder(part.parent, folder.as_deref());
+        builder.body(part, parent, !shown.is_some_and(|s| s.hidden.contains(&body.name)))?;
+    }
+    if let Some(shown) = shown {
+        builder.sketches(&shown.sketches);
+        builder.pictures(&shown.pictures);
+    }
+    builder.finish()
 }
 
-fn scene_of(name: &str, tree: &[GlbNode], bodies: Vec<GlbBody>, materials: &[GlbMaterial]) -> Result<Scene> {
-    let mut scene = Scene { name: name.into(), ..Default::default() };
-    if materials.iter().any(|m| m.glass.is_some()) {
-        scene.notes.push("glass is written as a see-through surface: how it bends and absorbs light is left out".into());
+/// A design's scene in the making.
+struct Builder {
+    scene: Scene,
+    /// The meshes made of the bodies of each name: the placements of one part share its mesh.
+    known: HashMap<String, Vec<usize>>,
+    folders: HashMap<(Option<usize>, String), usize>,
+}
+
+impl Builder {
+    fn new(name: &str, tree: &[GlbNode], materials: &[GlbMaterial]) -> Self {
+        let scene = Scene {
+            name: name.into(),
+            materials: materials.iter().map(look).collect(),
+            nodes: tree.iter().map(|n| Node { parent: n.parent, local: n.matrix, ..Node::new(n.name.clone()) }).collect(),
+            ..Default::default()
+        };
+        Self { scene, known: HashMap::new(), folders: HashMap::new() }
     }
-    scene.materials = materials.iter().map(look).collect();
-    scene.nodes = tree.iter().map(|n| Node { parent: n.parent, local: n.matrix, ..Node::new(n.name.clone()) }).collect();
-    // The placements of one part share its mesh.
-    let mut known: HashMap<String, Vec<usize>> = HashMap::new();
-    for body in bodies {
+
+    fn add(&mut self, node: Node) -> usize {
+        self.scene.nodes.push(node);
+        self.scene.nodes.len() - 1
+    }
+
+    /// The object for the folder `path` (`Frame/Rails`) of the object `parent`.
+    fn folder(&mut self, parent: Option<usize>, path: Option<&str>) -> Option<usize> {
+        path.into_iter().flat_map(|p| p.split('/')).fold(parent, |parent, name| {
+            let key = (parent, name.to_string());
+            let at = self.folders.get(&key).copied().unwrap_or_else(|| self.add(Node { parent, ..Node::new(name) }));
+            self.folders.insert(key, at);
+            Some(at)
+        })
+    }
+
+    fn body(&mut self, body: GlbBody, parent: Option<usize>, visible: bool) -> Result<()> {
         let (mesh, slots) = welded(&body)?;
         if mesh.face_count() == 0 {
-            continue;
+            return Ok(());
         }
-        let same = known.entry(body.name.clone()).or_default();
-        let at = match same.iter().find(|&&at| scene.meshes.get(at) == Some(&mesh)) {
+        let same = self.known.entry(body.name.clone()).or_default();
+        let at = match same.iter().find(|&&at| self.scene.meshes.get(at) == Some(&mesh)) {
             Some(at) => *at,
             None => {
-                scene.meshes.push(mesh);
-                same.push(scene.meshes.len() - 1);
-                scene.meshes.len() - 1
+                self.scene.meshes.push(mesh);
+                same.push(self.scene.meshes.len() - 1);
+                self.scene.meshes.len() - 1
             }
         };
-        let slots = slots.into_iter().map(Some).collect();
-        scene.nodes.push(Node { parent: body.parent, mesh: Some(at), slots, ..Node::new(body.name) });
+        self.add(Node { parent, mesh: Some(at), slots: slots.into_iter().map(Some).collect(), visible, ..Node::new(body.name) });
+        Ok(())
     }
-    if scene.meshes.is_empty() {
-        return Err(IoError::Empty);
+
+    /// Each sketch as thin tubes along its curves: the other programs show surfaces only.
+    fn sketches(&mut self, sketches: &[DrawnSketch]) {
+        const SIDES: u32 = 6;
+        if sketches.is_empty() {
+            return;
+        }
+        let points = || sketches.iter().flat_map(|s| s.curves.iter().flatten().copied());
+        let bodies =
+            self.scene.worlds().into_iter().zip(&self.scene.nodes).filter_map(|(world, node)| Some((world, self.scene.meshes.get(node.mesh?)?)));
+        let bodies = bodies.flat_map(|(world, mesh)| mesh.points.iter().map(move |p| affine::apply_point(&world, *p)));
+        let radius = (extent(points().chain(bodies)) * 5e-4).clamp(0.02, 5.0);
+        let mut names = Vec::new();
+        let material = self.scene.materials.len();
+        for sketch in sketches {
+            let mut mesh = Mesh { name: sketch.name.clone(), starts: vec![0], ..Default::default() };
+            for (points, faces) in sketch.curves.iter().filter_map(|path| tube(path, radius, SIDES)) {
+                let from = mesh.points.len() as u32;
+                mesh.points.extend(points);
+                for face in faces {
+                    mesh.corners.extend(face.iter().map(|c| c + from));
+                    mesh.starts.push(mesh.corners.len() as u32);
+                }
+            }
+            if mesh.face_count() > 0 {
+                mesh.smooth = vec![false; mesh.face_count()];
+                self.scene.meshes.push(mesh);
+                let mesh = Some(self.scene.meshes.len() - 1);
+                self.add(Node { mesh, slots: vec![Some(material)], ..Node::new(sketch.name.clone()) });
+                names.push(sketch.name.as_str());
+            }
+        }
+        if !names.is_empty() {
+            self.scene.materials.push(Material { color: [0.02, 0.02, 0.02], roughness: 0.8, ..Material::new("Sketch curves") });
+            self.scene.notes.push(format!("the curves of {} are written as tubes {} mm across", names.join(", "), round(radius * 2.0)));
+        }
     }
-    Ok(scene)
+
+    /// Each image as a sheet on both sides of where the design has it, clear of the face it is on.
+    fn pictures(&mut self, pictures: &[Picture]) {
+        for picture in pictures {
+            let normal = cad_geom::vector::unit_or_z(cad_geom::polygon_normals::area_vector(&picture.corners));
+            let lifted = |by: f64| picture.corners.map(|p| cad_geom::vector::add(p, cad_geom::vector::scaled(normal, by)));
+            let coords = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+            let mesh = Mesh {
+                name: picture.name.clone(),
+                points: [lifted(DECAL_LIFT_MM), lifted(-DECAL_LIFT_MM)].concat(),
+                starts: vec![0, 4, 8],
+                corners: vec![0, 1, 2, 3, 7, 6, 5, 4],
+                uvs: vec![UvLayer { name: "UVMap".into(), coords: coords.into_iter().chain(coords.into_iter().rev()).collect() }],
+                ..Default::default()
+            };
+            let extension = if picture.image.starts_with(b"\x89PNG") { "png" } else { "jpg" };
+            let texture =
+                Texture { name: picture.name.clone(), file: format!("{}.{extension}", picture.name), bytes: picture.image.as_slice().into() };
+            let mut material = Material { color: [1.0; 3], roughness: 0.8, ..Material::new(picture.name.clone()) };
+            material.maps.insert(Channel::Color, Map::new(self.scene.textures.len()));
+            if extension == "png" {
+                material.maps.insert(Channel::Opacity, Map { pick: Pick::Alpha, ..Map::new(self.scene.textures.len()) });
+            }
+            let slots = vec![Some(self.scene.materials.len())];
+            self.scene.textures.push(texture);
+            self.scene.materials.push(material);
+            self.scene.meshes.push(mesh);
+            let mesh = Some(self.scene.meshes.len() - 1);
+            for place in &picture.places {
+                self.add(Node { local: *place, mesh, slots: slots.clone(), ..Node::new(picture.name.clone()) });
+            }
+        }
+    }
+
+    fn finish(self) -> Result<Scene> {
+        if self.scene.meshes.is_empty() {
+            return Err(IoError::Empty);
+        }
+        self.scene.check()?;
+        Ok(self.scene)
+    }
+}
+
+/// The longest side of the box round these points.
+fn extent(points: impl Iterator<Item = [f64; 3]>) -> f64 {
+    let mut span = [(f64::INFINITY, f64::NEG_INFINITY); 3];
+    for point in points {
+        for ((low, high), v) in span.iter_mut().zip(point) {
+            (*low, *high) = (low.min(v), high.max(v));
+        }
+    }
+    span.iter().map(|(low, high)| high - low).fold(0.0, f64::max)
+}
+
+/// A length to two figures, for a message.
+fn round(length: f64) -> f64 {
+    (length * 100.0).round() / 100.0
 }
 
 fn look(m: &GlbMaterial) -> Material {
     let linear = m.color.map(solidcraft_color::srgb::decode8);
-    let (color, opacity) = m.glass.as_ref().map_or((linear, m.alpha), |g| (g.tint, 0.25));
-    Material { color, opacity, metallic: m.metallic, roughness: m.roughness, ior: m.ior.max(1.0), ..Material::new(m.name.clone()) }
+    let (color, opacity, transmission) = m.glass.as_ref().map_or((linear, m.alpha, 0.0), |g| (g.tint, 1.0, 1.0));
+    Material { color, opacity, transmission, metallic: m.metallic, roughness: m.roughness, ior: m.ior.max(1.0), ..Material::new(m.name.clone()) }
 }
 
 /// A body's mesh with one point where its faces meet, each corner keeping its face's normal, and

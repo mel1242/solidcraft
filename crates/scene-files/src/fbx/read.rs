@@ -7,7 +7,9 @@ use cad_geom::trs::{self, TurnOrder};
 
 use solidcraft_color::srgb;
 
+use super::material::{PHYSICAL, parameter};
 use super::tree::{self, Element, Value};
+use crate::frame::Frame;
 use crate::scene::{Names, file_name, last_part};
 use crate::{Channel, ColorLayer, Error, Layer, Loader, Map, Material, Mesh, Node, Result, Scene, ShapeKey, Texture, UvLayer, limits};
 
@@ -205,12 +207,11 @@ fn frames(global: &Settings<'_>, axes: Axes) -> Result<(Matrix, Matrix)> {
         }
         affine::from_axes(rows, [0.0; 3])
     };
-    // The file's unit in centimetres.
-    let scale = trs::scale_matrix([unit * 10.0; 3]);
-    let y_up_to_scene = affine::from_axes([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]], [0.0; 3]);
+    // The file gives its unit in centimetres.
+    let unit = unit * 10.0;
     Ok(match axes {
-        Axes::File => (affine::concat(&to(false), &scale), IDENTITY),
-        Axes::YUp => (affine::concat(&y_up_to_scene, &scale), to(true)),
+        Axes::File => (affine::concat(&to(false), &trs::scale_matrix([unit; 3])), IDENTITY),
+        Axes::YUp => (Frame::Y_UP.in_units_of(unit).to_scene(), to(true)),
     })
 }
 
@@ -524,7 +525,28 @@ fn look(o: &Object<'_>, blender: bool) -> Material {
     }
     let metal = first(&["Maya|metallic", "Maya|metalness"]).or_else(|| o.real("ReflectionFactor").filter(|_| blender));
     m.metallic = metal.map_or(0.0, unit);
+    if [o.real("3dsMax|ClassIDa"), o.real("3dsMax|ClassIDb")] == PHYSICAL.map(|id| Some(id as f64)) {
+        physical(o, &mut m);
+    }
     m
+}
+
+/// The numbers of a 3ds Max Physical Material, which it has beside FBX's own.
+fn physical(o: &Object<'_>, m: &mut Material) {
+    let real = |name: &str| o.real(&parameter(name));
+    let unit = |x: f64| x.clamp(0.0, 1.0);
+    if let Some(c) = o.vector(&parameter("base_color")) {
+        m.color = c.map(|v| unit(v * unit(real("base_weight").unwrap_or(1.0))));
+    }
+    let inverse = real("roughness_inv").is_some_and(|v| v != 0.0);
+    m.roughness = real("roughness").map_or(m.roughness, |r| if inverse { 1.0 - unit(r) } else { unit(r) });
+    m.metallic = real("metalness").map_or(m.metallic, unit);
+    m.ior = real("trans_ior").filter(|v| *v >= 1.0).unwrap_or(m.ior);
+    // A file for Unity says how faded a surface is in both ways.
+    if real("cutout").is_some() || o.real("Opacity").is_none() {
+        m.opacity = real("cutout").map_or(1.0, unit);
+        m.transmission = real("transparency").map_or(0.0, unit);
+    }
 }
 
 /// The values of one layer of a mesh, one per corner.

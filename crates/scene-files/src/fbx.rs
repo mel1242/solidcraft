@@ -6,20 +6,18 @@
 //! binary file's end are those of the `fbxcel` crate (MIT OR Apache-2.0), see ATTRIBUTION.md.
 
 mod ascii;
+mod material;
+mod preset;
 mod read;
 mod tree;
 mod write;
 
+pub use preset::{Options, Target};
 pub use read::{Axes, read};
 pub use write::write;
 
 /// Largest FBX file read.
-pub const MAX_FBX_BYTES: usize = 1 << 30;
-
-/// Whether `bytes` start as an FBX file does, binary or text.
-pub fn is_fbx(bytes: &[u8]) -> bool {
-    bytes.starts_with(tree::MAGIC) || ascii::version(bytes).is_some()
-}
+const MAX_FBX_BYTES: usize = 1 << 30;
 
 #[cfg(test)]
 mod tests;

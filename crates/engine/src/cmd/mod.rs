@@ -567,6 +567,7 @@ mod tab_layouts;
 mod tab_views;
 pub(crate) mod threads;
 mod tolerance_stack;
+mod unity_files;
 mod varying_size;
 mod vertex_chamfer;
 mod view_dxf;
@@ -1144,6 +1145,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(parameter_sweep::COMMANDS.iter());
     v.extend(file::COMMANDS.iter());
     v.extend(scene_files::COMMANDS.iter());
+    v.extend(unity_files::COMMANDS.iter());
     v.extend(file_library::COMMANDS.iter());
     v.extend(file_locks::COMMANDS.iter());
     v.extend(board_import::COMMANDS.iter());

@@ -150,6 +150,8 @@ pub struct Material {
     pub name: String,
     pub color: [f64; 3],
     pub opacity: f64,
+    /// The share of the light that goes through it, bent by `ior`, as through glass.
+    pub transmission: f64,
     pub metallic: f64,
     pub roughness: f64,
     pub ior: f64,
@@ -159,8 +161,23 @@ pub struct Material {
 }
 
 impl Material {
+    /// How opaque it is for a program that can't bend light: glass is mostly seen through.
+    pub fn faded(&self) -> f64 {
+        self.opacity * (1.0 - 0.75 * self.transmission)
+    }
+
     pub fn new(name: impl Into<String>) -> Self {
-        Self { name: name.into(), color: [0.8; 3], opacity: 1.0, metallic: 0.0, roughness: 0.5, ior: 1.5, emission: [0.0; 3], maps: BTreeMap::new() }
+        Self {
+            name: name.into(),
+            color: [0.8; 3],
+            opacity: 1.0,
+            transmission: 0.0,
+            metallic: 0.0,
+            roughness: 0.5,
+            ior: 1.5,
+            emission: [0.0; 3],
+            maps: BTreeMap::new(),
+        }
     }
 }
 
@@ -409,11 +426,12 @@ impl Scene {
         self
     }
 
-    /// The scene with no sheared node, for a format that keeps a position, a rotation and a scale:
-    /// such a node goes to the top with its shape as it is seen. Returns the names it did that to.
-    pub(crate) fn without_shear(mut self) -> Result<(Self, Vec<String>)> {
+    /// The scene with no sheared node, for a `program` that keeps a position, a rotation and a
+    /// scale: such a node goes to the top with its shape as it is seen. Returns what it says of
+    /// each.
+    pub(crate) fn without_shear(mut self, program: &str) -> (Self, Vec<String>) {
         let worlds = self.worlds();
-        let mut baked = Vec::new();
+        let mut notes = Vec::new();
         let mut flat = BTreeSet::new();
         for i in 0..self.nodes.len() {
             let Some(node) = self.nodes.get_mut(i) else { break };
@@ -426,7 +444,7 @@ impl Scene {
                 continue;
             }
             flat.insert(i);
-            baked.push(node.name.clone());
+            notes.push(format!("\"{}\" is skewed, which {program} can't place: it is written at the top with its shape as seen", node.name));
             node.parent = None;
             node.local = IDENTITY;
             if let Some(mut mesh) = node.mesh.and_then(|m| self.meshes.get(m)).cloned() {
@@ -435,7 +453,7 @@ impl Scene {
                 self.meshes.push(mesh);
             }
         }
-        Ok((self, baked))
+        (self, notes)
     }
 
     /// The parts of a node's placement; [`Scene::without_shear`] makes sure there are some.
@@ -485,7 +503,7 @@ impl Scene {
             return Err(Error::Invalid("a layer comes before its parent".into()));
         }
         for m in &self.materials {
-            let numbers = [m.opacity, m.metallic, m.roughness, m.ior].into_iter().chain(m.color).chain(m.emission);
+            let numbers = [m.opacity, m.transmission, m.metallic, m.roughness, m.ior].into_iter().chain(m.color).chain(m.emission);
             let maps = m.maps.values().flat_map(|t| [t.offset[0], t.offset[1], t.scale[0], t.scale[1], t.turn, t.strength]);
             if numbers.chain(maps).any(|v| !v.is_finite()) || m.maps.values().any(|t| t.texture >= self.textures.len()) {
                 return Err(bad(&m.name, "is a material with a value that is not a number or a texture that is not there"));
@@ -524,22 +542,50 @@ impl Scene {
     }
 }
 
-/// Names that differ from each other: the first of a name keeps it, later ones get a number.
-#[derive(Default)]
-pub(crate) struct Names(HashSet<String>);
+/// Names that differ from each other: the first of a name keeps it, later ones get a number
+/// (`Bolt.001`).
+pub(crate) struct Names {
+    taken: HashSet<String>,
+    /// The longest name, in bytes.
+    longest: usize,
+    /// Whether capitals make a name another.
+    cased: bool,
+}
+
+impl Default for Names {
+    /// Names that can be files' too: of any length, and no two alike but for capitals.
+    fn default() -> Self {
+        Self { taken: HashSet::new(), longest: usize::MAX, cased: false }
+    }
+}
 
 impl Names {
-    /// `name` (or `fallback` when it is blank), numbered (`Bolt.001`) when it is taken.
+    /// Names of at most `longest` bytes, which capitals make differ.
+    pub fn up_to(longest: usize) -> Self {
+        Self { taken: HashSet::new(), longest, cased: true }
+    }
+
+    /// `name` (or `fallback` when it is blank), shortened to fit and numbered when it is taken.
     pub fn unique(&mut self, name: &str, fallback: &str) -> String {
         let name = if name.trim().is_empty() { fallback } else { name };
-        let mut out = name.to_string();
+        let mut out = cut(name, self.longest).to_string();
         let mut n = 0u32;
-        while !self.0.insert(out.to_lowercase()) {
+        while !self.taken.insert(if self.cased { out.clone() } else { out.to_lowercase() }) {
             n += 1;
-            out = format!("{name}.{n:03}");
+            let end = format!(".{n:03}");
+            out = format!("{}{end}", cut(name, self.longest.saturating_sub(end.len())));
         }
         out
     }
+}
+
+/// The start of `text` that is at most `bytes` long.
+pub(crate) fn cut(text: &str, bytes: usize) -> &str {
+    let mut end = bytes.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.get(..end).unwrap_or(text)
 }
 
 /// `name` as a file's: without what file systems refuse, never blank or a device's name.

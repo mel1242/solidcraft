@@ -89,7 +89,7 @@ fn parts_of_an_image_and_their_inverse_come_back() {
 #[test]
 fn hostile_blender_files_never_panic() {
     hostile(&write(&sample()).unwrap().0, back);
-    assert!(back(b"BLENDER-v402").is_err());
+    assert!(back(b"BLENDER-v405").is_err());
     assert!(back(b"PK\x03\x04").unwrap_err().to_string().contains("not a Blender file"));
 }
 

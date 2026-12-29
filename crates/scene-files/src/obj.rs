@@ -107,7 +107,7 @@ fn materials_of(scene: &Scene, names: &[String], files: &[Option<String>]) -> St
         line(&mut out, "Kd", shown_color(m.color));
         line(&mut out, "Ks", [0.5; 3]);
         line(&mut out, "Ke", m.emission);
-        let _ = writeln!(out, "Ns {:.3}\nNi {:.4}\nd {:.4}", (1.0 - m.roughness) * (1.0 - m.roughness) * 1000.0, m.ior, m.opacity);
+        let _ = writeln!(out, "Ns {:.3}\nNi {:.4}\nd {:.4}", (1.0 - m.roughness) * (1.0 - m.roughness) * 1000.0, m.ior, m.faded());
         // The PBR numbers many programs add.
         let _ = writeln!(out, "Pr {:.4}\nPm {:.4}\nillum 2", m.roughness, m.metallic);
         for (channel, map) in &m.maps {

@@ -8,15 +8,19 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde_json::{Value, json};
+use solidcraft_doc::export_curves::sketch_at_copy;
+use solidcraft_doc::{ModelState, SolvedSketch};
+use solidcraft_geom::PlaneGeom as _;
 use solidcraft_io::Format;
-use solidcraft_io::scene_files::{self as scenes, Holds, Scene, SceneFormat, WriteOptions};
+use solidcraft_io::scene_files::{self as scenes, DrawnSketch, Holds, Picture, Scene, SceneFormat, Shown, WriteOptions};
 
 use super::CommandSpec;
 use super::file::{self, usable_path, write_export_file};
 use crate::params::{bad, str_};
-use crate::schema::file::{ExportResult, UnityPipelineParam, UnityVersionParam};
+use crate::schema::file::{ExportResult, FbxPresetParam, ModelThreads, UnityPipelineParam, UnityVersionParam};
 use crate::schema::scene_files::{ConvertParams, ConvertResult};
 use crate::schema::{TypedContract, output_schema_for};
+use crate::view::{sketch_shown, sketch_shown_at};
 use crate::{EngineError, Result, Session};
 
 const CONVERT_CONTRACT: TypedContract<ConvertParams> = TypedContract::new();
@@ -31,18 +35,27 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("file.convert", "Conver
         "input: the 3D file to read (.fbx, .blend, .unitypackage, a .unity or .prefab in its Unity project, the project's folder or a .zip of it, or any file SolidCraft opens); ",
         "output: the file to write (.fbx, .blend, .unitypackage, .glb, .obj, .stl, .3mf or another format file.export writes; with format: unity-project a .zip or the folder to make); ",
         "format?: as file.export takes it (default from the extension); ",
-        "asset?: the part of a Unity package or project to read, by its path in it or the end of one (default its scenes, else its prefabs and models that are not part of another); ",
+        "asset?: the part of a Unity package or project to read, by its path in it or the end of one (default its prefabs, models and meshes that no other prefab uses, else its scenes); ",
         "shape_keys?: {name: weight} (0 none, 1 full; default the file's own weights); ",
+        "fbx_preset?: blender|unity (the program an FBX file is for: its axes and FBX version; default neither); fbx_custom?: bool (with fbx_preset, default false: true writes it so that the program reads all of it); ",
         "unity_version?: 2022.3|6000.0 (a project; default 2022.3); unity_pipeline?: built-in|universal (a package's materials; default built-in); ",
         "overwrite?: bool (default false) ",
         "→ {input, path, bytes, format, files, objects, meshes, shape_keys, materials, textures, layers, warnings}: between FBX, Blender, Unity, GLB and OBJ, meshes, shape keys, materials, images, objects and layers are kept where the format has them; to a format for printing the meshes are written as the file shows them. The open design is unchanged",
     ))];
 
-/// `unity_version` and `unity_pipeline` for a Unity file.
+/// `fbx_preset` and `fbx_custom` for an FBX file, `unity_version` and `unity_pipeline` for a Unity
+/// one.
 fn write_options(p: &Value, cmd: &str, format: Format) -> Result<WriteOptions> {
+    let (preset, custom) = crate::schema::file::fbx_options(p.get("fbx_preset"), p.get("fbx_custom"), format).map_err(|e| bad(cmd, e))?;
     let version = crate::schema::file::unity_version(p.get("unity_version"), format).map_err(|e| bad(cmd, e))?;
     let pipeline = crate::schema::file::unity_pipeline(p.get("unity_pipeline"), format).map_err(|e| bad(cmd, e))?;
     let mut options = WriteOptions::default();
+    options.fbx.custom = custom;
+    options.fbx.target = match preset {
+        None => scenes::FbxTarget::Any,
+        Some(FbxPresetParam::Blender) => scenes::FbxTarget::Blender,
+        Some(FbxPresetParam::Unity) => scenes::FbxTarget::Unity,
+    };
     if version == Some(UnityVersionParam::V6000_0) {
         options.unity.editor = scenes::Editor::V6000_0;
     }
@@ -57,8 +70,14 @@ fn write_options(p: &Value, cmd: &str, format: Format) -> Result<WriteOptions> {
 pub(super) fn export(s: &Session, cmd: &str, path: &str, format: Format, scene_format: SceneFormat, bodies: &[String], p: &Value) -> Result<Value> {
     let options = write_options(p, cmd, format)?;
     let quality = file::mesh_quality(p, cmd)?;
-    let scene = design_scene(s, cmd, path, bodies, quality.quality, file::hierarchy(p, cmd, format)?)?;
-    let mut warnings = scene.notes.clone();
+    let mut warnings = Vec::new();
+    // A custom FBX holds all the design shows; chosen bodies are written without what is beside them.
+    let shown = match options.fbx.custom {
+        true => Some(shown(s, p.get("bodies").and_then(Value::as_array).is_none_or(Vec::is_empty), &mut warnings)?),
+        false => None,
+    };
+    let scene = design_scene(s, cmd, path, bodies, quality.quality, file::hierarchy(p, cmd, format)?, shown.as_ref())?;
+    warnings.extend(scene.notes.iter().cloned());
     let bound = super::render::bound_bodies(s, cmd)?;
     for (body, (setup, what)) in bound.iter().filter(|(b, _)| bodies.is_empty() || bodies.contains(b)) {
         warnings.push(format!(
@@ -72,12 +91,100 @@ pub(super) fn export(s: &Session, cmd: &str, path: &str, format: Format, scene_f
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
-/// The design's bodies as a scene named after the file.
-fn design_scene(s: &Session, cmd: &str, path: &str, bodies: &[String], quality: solidcraft_io::MeshQuality, hierarchy: bool) -> Result<Scene> {
+/// What the design shows beside its bodies' meshes: which bodies are hidden and, for the `whole`
+/// design, the curves of the sketches and the pictures the view shows. `warnings` gets what the
+/// design has that no FBX file can hold.
+fn shown(s: &Session, whole: bool, warnings: &mut Vec<String>) -> Result<Shown> {
+    let world = s.world_state()?;
+    let hidden = world.bodies.iter().filter(|b| !s.body_visible(&b.name)).map(|b| b.name.clone()).collect();
+    let mut shown = Shown { hidden, ..Default::default() };
+    if whole {
+        shown.sketches = drawn_sketches(s, &world)?;
+        shown.pictures = pictures(s, warnings);
+        left_out(s, warnings)?;
+    }
+    Ok(shown)
+}
+
+/// The curves of the sketches the view shows, at each placement they are shown at.
+fn drawn_sketches(s: &Session, world: &ModelState) -> Result<Vec<DrawnSketch>> {
+    let draw = |ss: &SolvedSketch| {
+        let sketch = &ss.sketch;
+        let helps = sketch
+            .curves
+            .iter()
+            .zip(sketch.cut_sources())
+            .map(|(c, source)| source || c.construction || c.centerline || c.infinite || c.spline_guide_owner().is_some());
+        let planar = helps
+            .enumerate()
+            .filter(|(_, helps)| !helps)
+            .map(|(at, _)| sketch.polyline(at).into_iter().map(|p| ss.plane.to_world(p)).collect::<Vec<_>>());
+        let curves = planar.chain(sketch.wires.iter().map(|w| w.pts.clone())).filter(|points| points.len() > 1);
+        DrawnSketch { name: ss.name.clone(), curves: curves.map(|points| points.iter().map(|p| [p.x, p.y, p.z]).collect()).collect() }
+    };
+    let mut out = Vec::new();
+    for ss in &world.sketches {
+        if sketch_shown(s, ss.feature) {
+            out.push(draw(ss));
+        }
+        for copy in world.sketch_copies.get(&ss.feature).into_iter().flat_map(|copies| copies.iter()) {
+            if sketch_shown_at(s, ss.feature, &copy.path) {
+                out.push(draw(&sketch_at_copy(ss, &copy.delta)?));
+            }
+        }
+    }
+    out.retain(|sketch| !sketch.curves.is_empty());
+    Ok(out)
+}
+
+/// The canvases and decals the view shows, at each placement of their components.
+fn pictures(s: &Session, warnings: &mut Vec<String>) -> Vec<Picture> {
+    let doc = file::shown_document(s);
+    let placements = doc.placements();
+    file::shown_decals(&doc, &s.model.state(), warnings)
+        .into_iter()
+        .map(|decal| {
+            let placed = placements.iter().filter(|(component, path, _)| *component == decal.component && s.occurrence_visible(path));
+            Picture {
+                name: decal.name,
+                corners: decal.local.map(|p| [p.x, p.y, p.z]),
+                places: placed.map(|(.., at)| *at).collect(),
+                image: decal.image,
+            }
+        })
+        .collect()
+}
+
+/// Says in `warnings` what the design has that an FBX file has no place for.
+fn left_out(s: &Session, warnings: &mut Vec<String>) -> Result<()> {
+    if !s.doc.point_clouds.is_empty() {
+        warnings.push(format!("point clouds left out ({}): FBX holds surfaces, not points", s.doc.point_clouds.len()));
+    }
+    let threads = file::cosmetic_threads(s, &ModelThreads::All)?;
+    if !threads.is_empty() {
+        let names: Vec<&str> = threads.iter().map(|(_, name)| name.as_str()).collect();
+        warnings.push(format!("cosmetic threads are written as smooth faces ({}): model_threads: all models them in the file", names.join(", ")));
+    }
+    if !s.doc.assembly.joints.is_empty() {
+        warnings.push(format!("joints left out ({}): FBX holds where the parts are, not how they move", s.doc.assembly.joints.len()));
+    }
+    Ok(())
+}
+
+/// The design's bodies as a scene named after the file, with the rest it shows when `shown` has it.
+fn design_scene(
+    s: &Session,
+    cmd: &str,
+    path: &str,
+    bodies: &[String],
+    quality: solidcraft_io::MeshQuality,
+    hierarchy: bool,
+    shown: Option<&Shown>,
+) -> Result<Scene> {
     let glass = super::render::glass_bodies(s, cmd, bodies)?;
     let options = solidcraft_io::GlbOptions { quality, hierarchy, glass };
     let world = s.world_state()?;
-    Ok(scenes::from_design(&file::shown_document(s), &s.model.state(), &world, bodies, &stem(path), &options)?)
+    Ok(scenes::from_design(&file::shown_document(s), &s.model.state(), &world, bodies, &stem(path), &options, shown)?)
 }
 
 fn stem(path: &str) -> String {
@@ -176,13 +283,13 @@ fn convert(_s: &mut Session, p: &Value) -> Result<Value> {
         }
         (None, _) => {
             let opened = between.execute("doc.open", &json!({"path": input}))?;
-            warnings.extend(opened.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string));
+            warnings.extend(warnings_of(&opened));
             None
         }
     };
     let scene = match (scene, target) {
         (None, Some(_)) => {
-            let mut scene = design_scene(&between, cmd, output, &[], solidcraft_io::MeshQuality::default(), true)?;
+            let mut scene = design_scene(&between, cmd, output, &[], solidcraft_io::MeshQuality::default(), true, None)?;
             count(&mut reply, &scene);
             warnings.append(&mut scene.notes);
             Some(scene)
@@ -203,13 +310,22 @@ fn convert(_s: &mut Session, p: &Value) -> Result<Value> {
             let written = between.execute("file.export", &export)?;
             reply.bytes = written.get("bytes").and_then(Value::as_u64).unwrap_or_default() as usize;
             reply.files = vec![output.to_string()];
-            warnings.extend(written.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string));
+            warnings.extend(warnings_of(&written));
         }
     }
+    reply.warnings = each_once(warnings);
+    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+fn warnings_of(reply: &Value) -> impl Iterator<Item = String> {
+    reply.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string)
+}
+
+/// The warnings without the ones said before.
+pub(super) fn each_once(mut warnings: Vec<String>) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     warnings.retain(|w| seen.insert(w.clone()));
-    reply.warnings = warnings;
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    warnings
 }
 
 fn count(reply: &mut ConvertResult, scene: &Scene) {
@@ -238,7 +354,7 @@ fn weights(p: &Value, cmd: &str) -> Result<BTreeMap<String, f64>> {
 fn read_scene(input: &str, asset: Option<&str>) -> Result<Option<Scene>> {
     let named = |e: solidcraft_io::IoError| EngineError::Other(format!("{input}: {e}"));
     if scenes::is_unity_project(input) {
-        return scenes::read_unity_project(input, asset).map(Some).map_err(named);
+        return scenes::UnityFiles::open(input).and_then(|files| files.read(asset)).map(Some).map_err(named);
     }
     if !SceneFormat::of(input).is_some_and(SceneFormat::is_read) {
         return Ok(None);

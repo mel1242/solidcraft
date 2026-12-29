@@ -818,6 +818,18 @@ pub struct ExportParams {
     /// SolidCraft 0.40 did). Default: true. Not read for the other formats.
     #[serde(default)]
     pub hierarchy: Option<bool>,
+    /// FBX only: the program the file is for, `blender` (4.5 LTS) or `unity` (2022.3). It gets the
+    /// program's axes, metres, and the FBX version it reads best: 7.4 for Blender, 7.7 (FBX 2020)
+    /// for Unity. Default: neither, which is FBX 7.4 with Y up. Not read for the other formats.
+    #[serde(default)]
+    pub fbx_preset: Option<FbxPresetParam>,
+    /// FBX with `fbx_preset` only: true writes a custom FBX, which the program reads all of with
+    /// its default import settings: metallic, roughness, opacity and refraction, names it takes as
+    /// they are, hidden bodies hidden, body folders as objects, the curves of the shown sketches
+    /// as thin tubes, and canvases and decals as textured sheets. `warnings` lists what an FBX
+    /// file can't hold. Default: false.
+    #[serde(default)]
+    pub fbx_custom: Option<bool>,
     /// Unity project only: the Unity version it opens in, `2022.3` (2022.3.22f1) or `6000.0`
     /// (6000.0.67f1). Default: 2022.3. Not read for the other formats.
     #[serde(default)]
@@ -1144,6 +1156,8 @@ impl<'de> Deserialize<'de> for ExportParams {
             flat_faces: None,
             curved_faces: None,
             hierarchy: None,
+            fbx_preset: None,
+            fbx_custom: None,
             unity_version: None,
             unity_pipeline: None,
             instance_suffix: None,
@@ -1389,6 +1403,8 @@ impl<'de> Deserialize<'de> for ExportParams {
             Some(Value::Bool(b)) => Some(*b),
             Some(_) => return Err(refuse("`hierarchy` must be true or false")),
         };
+        let (preset, custom) = fbx_options(m.get("fbx_preset"), m.get("fbx_custom"), format).map_err(refuse::<D::Error>)?;
+        (out.fbx_preset, out.fbx_custom) = (preset, custom.then_some(true));
         out.unity_version = unity_version(m.get("unity_version"), format).map_err(refuse::<D::Error>)?;
         out.unity_pipeline = unity_pipeline(m.get("unity_pipeline"), format).map_err(refuse::<D::Error>)?;
         out.instance_suffix = match m.get("instance_suffix") {
@@ -1398,6 +1414,30 @@ impl<'de> Deserialize<'de> for ExportParams {
             Some(_) => return Err(refuse("`instance_suffix` must be true or false")),
         };
         Ok(out)
+    }
+}
+
+/// The program an FBX file is written for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum FbxPresetParam {
+    Blender,
+    Unity,
+}
+
+/// `fbx_preset` and `fbx_custom` as `file.export` and `file.convert` read them: none and false for
+/// a format that takes neither.
+///
+/// # Errors
+/// Another program than the two, a custom file for none, or `fbx_custom` that is no bool.
+pub fn fbx_options(preset: Option<&Value>, custom: Option<&Value>, format: Format) -> Result<(Option<FbxPresetParam>, bool), String> {
+    let read = format.takes("fbx_preset");
+    let preset = choice(preset, read, "fbx_preset", &[("blender", FbxPresetParam::Blender), ("unity", FbxPresetParam::Unity)])?;
+    match custom.filter(|_| read) {
+        None | Some(Value::Null | Value::Bool(false)) => Ok((preset, false)),
+        Some(Value::Bool(true)) if preset.is_some() => Ok((preset, true)),
+        Some(Value::Bool(true)) => Err("`fbx_custom` needs `fbx_preset`: blender or unity".into()),
+        Some(_) => Err("`fbx_custom` must be true or false".into()),
     }
 }
 
@@ -1904,6 +1944,11 @@ pub struct OpenParams {
     /// feature, its other meshes as mesh bodies). Default: meshes.
     #[serde(default)]
     pub geometry: Option<super::insert_mesh::GeometryParam>,
+    /// For a Unity package or project (a .unitypackage, a .unity or .prefab in its project, the
+    /// project's folder or a .zip of it): the models to open, as `file.insert_unity` takes them.
+    /// Default: the prefabs, models and meshes no other prefab uses, else the scenes.
+    #[serde(default)]
+    pub models: Option<Vec<super::unity_files::UnityModelParam>>,
     /// For a 3MF, STL, OBJ or glTF file only (refused for any other): true moves the mesh so its
     /// box is centred on X and Y with its base on Z = 0. Default: false.
     #[serde(default)]
@@ -2358,6 +2403,8 @@ pub enum OpenResult {
     PointCloud(OpenedPointCloud),
     /// A STEP, IGES, FreeCAD, Rhino or mesh file.
     File(OpenedFile),
+    /// Models of a Unity package or project.
+    Unity(super::unity_files::OpenedUnity),
     /// A file an importer plugin made into a new, unsaved design, with its loss report.
     Imported(crate::schema::plugin::ImportedDesign),
 }

@@ -16,15 +16,10 @@ pub use write::write;
 use crate::{Error, Result};
 
 /// Largest Blender file read, packed or not.
-pub const MAX_BLEND_BYTES: usize = 1 << 30;
+const MAX_BLEND_BYTES: usize = 1 << 30;
 
 pub(crate) fn bad(message: impl Into<String>) -> Error {
     Error::Invalid(format!("Blender: {}", message.into()))
-}
-
-/// Whether `bytes` start as a Blender file does. A compressed one is told by reading it.
-pub fn is_blend(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"BLENDER")
 }
 
 /// The file's bytes, expanded when they are packed (gzip, or Zstandard frames), at most `max`.

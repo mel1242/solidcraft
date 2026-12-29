@@ -11,7 +11,6 @@ workspace = true
 [dependencies]
 # Placements in parts, maps between frames, polygon normals and det's transcendental functions.
 cad-geom = { workspace = true }
-cad-values = { workspace = true }
 # Linear and sRGB colours.
 solidcraft-color = { workspace = true }
 # FBX arrays (zlib), Unity packages (gzip), Blender files (gzip, Zstandard).

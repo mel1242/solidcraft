@@ -150,8 +150,8 @@ fn a_unity_project_reads_from_its_folder_its_zip_and_a_prefab_in_it() {
     let zip = zipped(&files, "Store Project").unwrap();
     let from_prefab = dir.join(&prefab).to_string_lossy().into_owned();
     for scene in [
-        read_unity_project(&folder, None).unwrap(),
-        read_unity_project(&folder, Some(&prefab)).unwrap(),
+        UnityFiles::open(&folder).unwrap().read(None).unwrap(),
+        UnityFiles::open(&folder).unwrap().read(Some(&prefab)).unwrap(),
         read(&zip, "store.zip", None, &mut nothing).unwrap(),
         read(&[], &from_prefab, None, &mut nothing).unwrap(),
     ] {

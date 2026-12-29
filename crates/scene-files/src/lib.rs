@@ -17,6 +17,7 @@
 
 pub mod blend;
 pub mod fbx;
+pub mod frame;
 pub mod glb;
 pub mod obj;
 pub mod scene;

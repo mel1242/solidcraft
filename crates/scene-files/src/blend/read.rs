@@ -10,6 +10,7 @@ use solidcraft_color::srgb;
 
 use super::dna::{Block, File, Numbers, View, text};
 use super::{bad, expanded, nodes};
+use crate::frame::Frame;
 use crate::scene::{file_name, last_part};
 use crate::{ColorLayer, Layer, Loader, Mesh, Node, Result, Scene, ShapeKey, Texture, UvLayer, limits};
 
@@ -32,13 +33,13 @@ const MAX_LIST: usize = 1_000_000;
 /// The file is not a Blender one of 2.80 or later, is damaged, or is over the size limits.
 pub fn read(bytes: &[u8], load: Loader<'_>) -> Result<Scene> {
     let bytes = expanded(bytes, super::MAX_BLEND_BYTES)?;
-    if !super::is_blend(&bytes) {
+    if !bytes.starts_with(b"BLENDER") {
         return Err(bad("this is not a Blender file"));
     }
     let file = File::read(&bytes)?;
     let mut r = Reader { file: &file, scene: Scene::default(), meshes: HashMap::new(), materials: HashMap::new(), images: HashMap::new() };
     let unit = r.objects(&mut *load)?;
-    let scene = r.scene.in_frame(&trs::scale_matrix([unit * 1000.0; 3]))?;
+    let scene = r.scene.in_frame(&Frame::BLENDER.in_units_of(unit * 1000.0).to_scene())?;
     scene.check()?;
     Ok(scene)
 }
@@ -448,8 +449,15 @@ impl Reader<'_, '_> {
         if sharp.contains(&true) {
             mesh.normals = polygon_normals::split_corner_normals(&mesh.points, &mesh.starts, &mesh.corners, &mesh.smooth, &sharp);
         }
-        if named("custom_normal").is_some() {
-            self.note(format!("\"{}\" has normals set by hand: its smooth and flat faces are read instead", mesh.name));
+        if let Some(set) = named("custom_normal") {
+            // As they are, from 4.5 on; before it they were turns from the ones worked out.
+            if set.kind == Kind::Vector && set.domain == Domain::Corner {
+                let all: Vec<[f64; 3]> = set.reals(n, corners)?;
+                let kept: Vec<[f64; 3]> = kept.iter().filter_map(|&c| all.get(c).copied()).collect();
+                mesh.normals = kept.into_iter().map(cad_geom::vector::unit_or_z).collect();
+            } else {
+                self.note(format!("\"{}\" has normals set by hand: its smooth and flat faces are read instead", mesh.name));
+            }
         }
         // Texture coordinates and colours.
         for l in &layers {

@@ -11,6 +11,7 @@ use cad_geom::det::DetMath;
 use serde_json::{Map as Fields, Value, json};
 use solidcraft_color::srgb;
 
+use crate::frame::Frame;
 use crate::{Channel, Error, Map, Material, Mesh, Pick, Result, Scene, Split};
 
 const FLOAT: u32 = 5126;
@@ -98,36 +99,25 @@ fn extent<const N: usize>(values: &[[f32; N]]) -> ([f32; N], [f32; N]) {
 }
 
 /// Which way is up in the file.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Up {
     /// Y, as glTF has it.
-    #[default]
     Y,
     /// Z, as the scene has it: for a reader that is told so.
     Z,
-}
-
-/// [`write_with`] with Y up, as every glTF file has it.
-///
-/// # Errors
-/// As [`write_with`]'s.
-pub fn write(scene: &Scene, split: Split<'_>) -> Result<(Vec<u8>, Vec<String>)> {
-    write_with(scene, split, Up::Y)
 }
 
 /// Writes the scene. `split` cuts a face with more than three corners into triangles.
 ///
 /// # Errors
 /// The scene is not whole ([`Scene::check`]), holds no mesh, or is too large for the format.
-pub fn write_with(scene: &Scene, split: Split<'_>, up: Up) -> Result<(Vec<u8>, Vec<String>)> {
+pub fn write(scene: &Scene, split: Split<'_>, up: Up) -> Result<(Vec<u8>, Vec<String>)> {
     scene.check()?;
-    // Millimetres with Z up to metres.
-    let axes = match up {
-        Up::Y => [[0.001, 0.0, 0.0], [0.0, 0.0, -0.001], [0.0, 0.001, 0.0]],
-        Up::Z => [[0.001, 0.0, 0.0], [0.0, 0.001, 0.0], [0.0, 0.0, 0.001]],
+    let frame = match up {
+        Up::Y => Frame::Y_UP,
+        Up::Z => Frame::BLENDER,
     };
-    let change = affine::from_axes(axes, [0.0; 3]);
-    let scene = scene.clone().in_frame(&change)?;
+    let scene = scene.clone().in_frame(&frame.from_scene())?;
     let mut notes = Vec::new();
     let mut buffers = Buffers::default();
     let (images, textures) = images(&scene, &mut buffers, &mut notes);
@@ -406,6 +396,10 @@ fn write_material(
             used.push("KHR_materials_emissive_strength");
         }
     }
+    if m.transmission > 0.0 {
+        extensions.insert("KHR_materials_transmission".into(), json!({"transmissionFactor": m.transmission}));
+        used.push("KHR_materials_transmission");
+    }
     if m.ior != 1.5 && m.ior >= 1.0 {
         extensions.insert("KHR_materials_ior".into(), json!({"ior": m.ior}));
         used.push("KHR_materials_ior");
@@ -440,7 +434,7 @@ mod tests {
     /// vertices at their point.
     #[test]
     fn a_scene_is_written_with_its_materials_images_and_shape_keys() {
-        let (bytes, notes) = write(&sample(), &|_| None).unwrap();
+        let (bytes, notes) = write(&sample(), &|_| None, Up::Y).unwrap();
         assert!(notes.is_empty(), "{notes:?}");
         let (doc, bin) = document(&bytes);
         assert_eq!(doc["buffers"][0]["byteLength"].as_u64().unwrap() as usize, bin.len());
@@ -474,7 +468,7 @@ mod tests {
     #[test]
     fn faces_are_split_as_asked_and_an_empty_scene_is_refused() {
         let count = |split: Split<'_>| {
-            let doc = document(&write(&sample(), split).unwrap().0).0;
+            let doc = document(&write(&sample(), split, Up::Y).unwrap().0).0;
             doc["accessors"].as_array().unwrap().iter().filter(|a| a["type"] == "SCALAR").map(|a| a["count"].as_u64().unwrap()).sum::<u64>()
         };
         // 12 triangles of the box, 3 + 5 of the pyramid; one for each square when asked so.
@@ -482,6 +476,6 @@ mod tests {
         assert_eq!(count(&|p| (p.len() == 4).then(|| vec![[0, 1, 2]])), 42);
         let mut empty = sample();
         empty.nodes.iter_mut().for_each(|n| n.mesh = None);
-        assert!(write(&empty, &|_| None).is_err());
+        assert!(write(&empty, &|_| None, Up::Y).is_err());
     }
 }

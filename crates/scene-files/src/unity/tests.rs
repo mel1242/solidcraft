@@ -21,7 +21,6 @@ fn a_scene_comes_back_from_a_package() {
     for pipeline in [Pipeline::BuiltIn, Pipeline::Universal] {
         let options = Options { pipeline, ..Default::default() };
         let (bytes, notes) = write_package(&scene, &options).unwrap();
-        assert!(is_package(&bytes));
         assert_eq!(notes.len(), 1, "only layers are lost: {notes:?}");
         let read = read_package(&bytes, None).unwrap();
         same(&read, &named(scene.clone()), Loss { layers: true, root: true });
@@ -58,8 +57,18 @@ fn a_scene_comes_back_from_a_project_with_its_layers() {
 const GUID: [&str; 4] =
     ["11111111111111111111111111111111", "22222222222222222222222222222222", "33333333333333333333333333333333", "44444444444444444444444444444444"];
 
+fn read_package(bytes: &[u8], only: Option<&str>) -> Result<Scene> {
+    let files = package_files(bytes)?;
+    let list: Vec<String> = files.keys().cloned().collect();
+    Project::open(&list, &mut |path: &str| files.get(path).cloned().ok_or_else(|| path.to_string()))?.read(only)
+}
+
 /// A project of these assets, each with a `.meta` file that names its GUID.
 fn project(assets: &[(&str, &str)], only: Option<&str>) -> Result<Scene> {
+    with_project(assets, |project| project.read(only))
+}
+
+fn with_project<T>(assets: &[(&str, &str)], act: impl FnOnce(&mut Project<'_>) -> Result<T>) -> Result<T> {
     let mut files: HashMap<String, Vec<u8>> = HashMap::new();
     for (i, (path, text)) in assets.iter().enumerate() {
         files.insert(path.to_string(), text.as_bytes().to_vec());
@@ -67,7 +76,7 @@ fn project(assets: &[(&str, &str)], only: Option<&str>) -> Result<Scene> {
     }
     let list: Vec<String> = files.keys().cloned().collect();
     let mut load = |name: &str| files.get(name).cloned().ok_or_else(|| name.to_string());
-    Project::open(&list, &mut load)?.read(only)
+    act(&mut Project::open(&list, &mut load)?)
 }
 
 /// A cube of 1 m, 2 to the right of its parent and 3 up, twice as large.
@@ -217,6 +226,59 @@ fn a_placed_prefab_has_its_changes_and_what_hangs_from_it() {
     let one = project(&assets, Some("Crate.prefab")).unwrap();
     assert_eq!(one.nodes.len(), 1);
     assert!(project(&assets, Some("Missing.prefab")).unwrap_err().to_string().contains("Missing.prefab"));
+}
+
+/// A scene with the crate, a lamp with no shape and a shelf that holds the crate again.
+fn street() -> String {
+    let object = |id: u32, name: &str, father: u32| {
+        format!(
+            "--- !u!1 &{id}00\nGameObject:\n  m_Name: {name}\n  m_IsActive: 1\n--- !u!4 &{id}01\nTransform:\n  m_GameObject: {{fileID: {id}00}}\n  m_LocalRotation: {{x: 0, y: 0, z: 0, w: 1}}\n  m_LocalPosition: {{x: 0, y: 1, z: 0}}\n  m_LocalScale: {{x: 1, y: 1, z: 1}}\n  m_Father: {{fileID: {father}}}\n"
+        )
+    };
+    let crate_in = |id: u32, father: u32| {
+        format!(
+            "--- !u!1001 &{id}00\nPrefabInstance:\n  m_Modification:\n    m_TransformParent: {{fileID: {father}}}\n    m_Modifications: []\n  m_SourcePrefab: {{fileID: 100100000, guid: 11111111111111111111111111111111, type: 3}}\n"
+        )
+    };
+    let parts = [object(5, "Lamp", 0), object(6, "Hall", 0), object(7, "Shelf", 601), crate_in(8, 701), crate_in(9, 0)];
+    format!("%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n{}", parts.concat())
+}
+
+#[test]
+fn models_are_chosen_from_the_files_and_from_the_hierarchy() {
+    let street = street();
+    let settings = "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!114 &11400000\nMonoBehaviour:\n  m_Name: Settings\n";
+    let assets =
+        [("Assets/Crate.prefab", PREFAB), ("Assets/Red.mat", MAT), ("Assets/Street.unity", street.as_str()), ("Assets/Settings.asset", settings)];
+    let listed = with_project(&assets, |p| Ok(p.assets())).unwrap();
+    let listed: Vec<_> = listed.iter().map(|a| (a.path.as_str(), a.kind, a.used)).collect();
+    assert_eq!(listed, [("Assets/Crate.prefab", AssetKind::Prefab, false), ("Assets/Street.unity", AssetKind::Scene, false)]);
+
+    let objects = with_project(&assets, |p| p.hierarchy("Street.unity")).unwrap();
+    let at = |name: &str| objects.iter().position(|o| o.name == name).unwrap();
+    assert_eq!(objects.len(), 5, "{objects:?}");
+    let (hall, shelf) = (at("Hall"), at("Shelf"));
+    assert_eq!((objects[shelf].parent, objects[shelf].mesh), (Some(hall), false));
+    let held = objects.iter().position(|o| o.parent == Some(shelf)).unwrap();
+    assert_eq!((objects[held].name.as_str(), objects[held].mesh), ("Crate", true));
+
+    // An object keeps its place in the scene: 1 up in each of two others, and 3 up itself.
+    let read = |object| with_project(&assets, |p| p.read_model(&Model { asset: "Street.unity".into(), object }));
+    let one = read(Some(shelf)).unwrap();
+    assert_eq!(one.name, "Shelf");
+    assert_eq!(one.nodes.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["Hall", "Shelf", "Crate"]);
+    assert_eq!(center(&one, 2), [-2000.0, 0.0, 5000.0]);
+    assert_eq!(read(None).unwrap().nodes.len(), 5);
+    assert!(read(Some(at("Lamp"))).is_err(), "it has no shape");
+    let off = street.replace("m_Name: Shelf\n  m_IsActive: 1", "m_Name: Shelf\n  m_IsActive: 0");
+    let assets_off = [("Assets/Crate.prefab", PREFAB), ("Assets/Red.mat", MAT), ("Assets/Street.unity", off.as_str())];
+    let shelf_off = with_project(&assets_off, |p| p.read_model(&Model { asset: "Street.unity".into(), object: Some(shelf) })).unwrap();
+    assert!(shelf_off.shown().iter().all(|shown| *shown), "an object that is off shows when it is chosen");
+    assert!(read(Some(99)).unwrap_err().to_string().contains("99"));
+    // Without a choice the prefab comes before the scene that shows it.
+    assert_eq!(project(&assets, None).unwrap().name, "Crate");
+    // A scene alone is read.
+    assert_eq!(project(&assets[1..], None).err().map(|e| e.to_string().contains("no mesh")), Some(true), "its crate is not there");
 }
 
 /// A triangle in the buffers of a mesh asset: positions and texture coordinates as 32-bit numbers,

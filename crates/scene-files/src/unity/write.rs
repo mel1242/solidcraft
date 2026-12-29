@@ -9,7 +9,7 @@ use solidcraft_color::srgb;
 
 use super::hash::{file_id, guid};
 use super::package::{self, Asset};
-use super::read::from_scene;
+use crate::frame::Frame;
 use crate::scene::{Names, file_name};
 use crate::{Channel, Error, Map, Material, Mesh, Pick, Result, Scene, fbx};
 
@@ -208,9 +208,7 @@ fn assets(scene: &Scene, options: &Options, layers: Option<&Layered>) -> Result<
     scene.check()?;
     let title = file_name(&scene.name, "SolidCraft");
     let base = format!("Assets/{title}");
-    let (mut scene, baked) = scene.clone().without_shear()?;
-    let mut notes: Vec<String> =
-        baked.iter().map(|n| format!("\"{n}\" is skewed, which Unity can't place: it is written at the top with its shape as seen")).collect();
+    let (mut scene, mut notes) = scene.clone().without_shear("Unity");
     // Unity finds a model's parts by name, so each has one of its own; a mesh is known by the
     // first object that shows it.
     let mut names = Names::default();
@@ -248,7 +246,7 @@ fn assets(scene: &Scene, options: &Options, layers: Option<&Layered>) -> Result<
     model.materials.iter_mut().for_each(|m| m.maps.clear());
     model.layers.clear();
     model.nodes.iter_mut().for_each(|n| n.layers.clear());
-    let (bytes, more) = fbx::write(&model)?;
+    let (bytes, more) = fbx::write(&model, &fbx::Options::default())?;
     notes.extend(more);
     let model = file(format!("{base}/{title}.fbx"), bytes, &importer(&scene, &materials));
     let model_guid = model.guid.clone();
@@ -327,7 +325,8 @@ fn write_material(m: &Material, textures: &[Option<String>], pipeline: Pipeline,
         Some((map, textures.get(map.texture)?.as_deref()?))
     };
     let color = image(Channel::Color);
-    let clear = m.opacity < 1.0 || image(Channel::Opacity).is_some();
+    let opacity = m.faded();
+    let clear = opacity < 1.0 || image(Channel::Opacity).is_some();
     let mut keywords = Vec::new();
     let mut images: BTreeMap<&str, (&Map, &str)> = BTreeMap::new();
     if let Some(found) = color {
@@ -430,7 +429,7 @@ fn write_material(m: &Material, textures: &[Option<String>], pipeline: Pipeline,
         let _ = writeln!(out, "    - {name}: {value}");
     }
     let [r, g, b] = shown;
-    let base = format!("{{r: {r}, g: {g}, b: {b}, a: {}}}", m.opacity);
+    let base = format!("{{r: {r}, g: {g}, b: {b}, a: {opacity}}}");
     let _ = write!(
         out,
         "    m_Colors:\n    - _BaseColor: {base}\n    - _Color: {base}\n    - _EmissionColor: {{r: {}, g: {}, b: {}, a: 1}}\n  m_BuildTextureStacks: []\n",
@@ -441,7 +440,7 @@ fn write_material(m: &Material, textures: &[Option<String>], pipeline: Pipeline,
 
 /// A prefab with an object for each node, showing the model's meshes.
 fn prefab(scene: &Scene, title: &str, model: &str, materials: &[String], layers: Option<&Layered>) -> Result<String> {
-    let scene = scene.clone().in_frame(&from_scene())?;
+    let scene = scene.clone().in_frame(&Frame::UNITY.from_scene())?;
     // Ids from what they stand for, so that a change to one object leaves the others'.
     let id = |kind: &str, name: &str| -> i64 { (file_id(kind, &format!("{title}/{name}"), 0) & i64::MAX) | 1 << 40 };
     let own = "  m_ObjectHideFlags: 0\n  m_CorrespondingSourceObject: {fileID: 0}\n  m_PrefabInstance: {fileID: 0}\n  m_PrefabAsset: {fileID: 0}\n";

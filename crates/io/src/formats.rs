@@ -35,6 +35,7 @@ mod unity;
 mod usd;
 mod write;
 
+pub use fbx::PRESETS as FBX_PRESETS;
 pub use read::{BrepRead, FormatReader, Imported, MeshRead, ReadOptions, SourceFile, read_brep, read_cloud, read_mesh};
 pub(crate) use write::Cadmpeg;
 pub use write::{Format, FormatWriter, WriteKind, WriteRequest};
@@ -703,6 +704,28 @@ pub fn import_filters(native: bool) -> Vec<(String, Vec<&'static str>)> {
 /// exactly these as a design's ([`design_save_filters`]).
 pub const DESIGN_SAVE_EXTS: [&str; 4] = [crate::SAVED_DESIGN_EXTS[0], crate::SAVED_DESIGN_EXTS[1], crate::SAVED_DESIGN_EXTS[2], "json"];
 
+/// A Save dialog's type for a file exported as `ext`: the format's English name and what its files
+/// end in, such as `STEP (*.step)`.
+pub fn save_type_label(ext: &str) -> String {
+    let label = exportable().find(|f| f.extensions.contains(&ext)).map_or_else(|| ext.to_ascii_uppercase(), |f| f.label.to_string());
+    format!("{label} (*.{ext})")
+}
+
+/// The types a Save dialog offers for a file `name` exported as one of `exts`, as (label,
+/// extensions). `each`: one for every extension, the one `name` ends with first, for a dialog that
+/// writes the chosen type's extension; else one for all of them.
+pub fn export_save_filters<'a>(name: &str, exts: &[&'a str], each: bool) -> Vec<(String, Vec<&'a str>)> {
+    match exts {
+        [ext] => vec![(save_type_label(ext), vec![*ext])],
+        _ if each => {
+            let own = std::path::Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or_default();
+            let (first, rest): (Vec<&str>, Vec<&str>) = exts.iter().partition(|e| e.eq_ignore_ascii_case(own));
+            first.into_iter().chain(rest).map(|ext| (save_type_label(ext), vec![ext])).collect()
+        }
+        _ => vec![("File".into(), exts.to_vec())],
+    }
+}
+
 /// The English name of a design file type, by its extension (without the dot, any case): what a
 /// save dialog's filter and a browser's file picker call it. The extension is only a label: each
 /// holds the same design.
@@ -752,6 +775,17 @@ mod lists_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_save_dialog_names_the_extension_of_an_export() {
+        assert_eq!(export_save_filters("Part.step", &["step"], true), [("STEP (*.step)".to_string(), vec!["step"])]);
+        assert_eq!(export_save_filters("Part.fbx", &["fbx"], false), [("FBX (*.fbx)".to_string(), vec!["fbx"])]);
+        // The name's own type first, or all in one where the dialog keeps the name as it is.
+        let each = export_save_filters("Part.igs", &["step", "igs", "fbx"], true);
+        assert_eq!(each.iter().map(|(label, _)| label.as_str()).collect::<Vec<_>>(), ["IGES (*.igs)", "STEP (*.step)", "FBX (*.fbx)"]);
+        assert_eq!(export_save_filters("Part.igs", &["step", "igs"], false).len(), 1);
+        assert_eq!(save_type_label("csv"), "CSV (*.csv)");
+    }
 
     #[test]
     fn ids_are_unique_and_extensions_lower_case() {

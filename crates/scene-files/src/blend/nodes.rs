@@ -155,6 +155,9 @@ pub(super) fn material(r: &mut Reader<'_, '_>, v: View<'_, '_>, load: Loader<'_>
     if let Some(ior) = plain(&["IOR"])?.filter(|v| *v > 0.0) {
         m.ior = ior;
     }
+    if let Some(share) = plain(&["Transmission Weight", "Transmission"])? {
+        m.transmission = share.clamp(0.0, 1.0);
+    }
     let shown = base.as_deref().and_then(color).filter(|c| c.iter().all(|v| v.is_finite()));
     if glows {
         m.color = [0.0; 3];

@@ -25,8 +25,8 @@ design · **3** Save · **4** Export: meshes, STEP, a DXF of the view, URDF, JSO
 | 3MF, STL, OBJ | mesh bodies | yes |
 | glTF 2.0 (`.glb`, `.gltf` with its `.bin` files) | mesh bodies in the node tree's components, materials as appearances | `.glb`: placed bodies with their colours, metallic and roughness, in metres with Y up |
 | OpenUSD (`.usd`, `.usda`, `.usdc`, `.usdz`), through cadmpeg | mesh bodies in the prim tree's components, materials as appearances; with `geometry: "exact"`, its B-reps as B-rep bodies | each body's mesh, named, with its exact B-rep where cadmpeg's model holds it; looks with metallic, roughness and opacity; the component tree; in metres with Z up, or meshes only with Y up for viewers (`purpose: distribution`) |
-| FBX (`.fbx`, version 7, binary and text) | mesh bodies in the file's objects, materials as appearances | binary 7.4: placed bodies with their looks, in centimetres with Y up |
-| Blender (`.blend`, 2.80 to 5.x) | mesh bodies in the scene's objects, materials as appearances | a document for Blender 4.2 or later |
+| FBX (`.fbx`, version 7, binary and text) | mesh bodies in the file's objects, materials as appearances | binary: placed bodies with their looks, for Blender 4.5 LTS (version 7.4, Z up) or Unity 2022.3 LTS (version 7.7, Y up), or as a custom FBX |
+| Blender (`.blend`, 2.80 to 5.x) | mesh bodies in the scene's objects, materials as appearances | a document for Blender 4.5 or later |
 | Unity package (`.unitypackage`), and `.unity` and `.prefab` files in their project | mesh bodies in the game objects, materials as appearances | the package, or a whole project as a `.zip` or a folder, for Unity 2022.3 or 6000.0 |
 | 3MF with face tags | as 3MF | each triangle tagged with its B-rep face, exact coordinates |
 | URDF | | the assembly as a robot: links with meshes, mass and inertia, joints from the assembly's joints |
@@ -127,6 +127,22 @@ with `unity_pipeline: "universal"`. **Unity Project** is a small project to add 
 same in its Assets folder: drag the prefab into a scene. It is saved as a `.zip` to unpack first;
 `file.export` with `format: "unity-project"` and a path that is no `.zip` writes the folder.
 `unity_version` is `2022.3` (the default) or `6000.0`. Glass is written as a see-through surface.
+
+An FBX file is written for one program, the **Preset**: Blender 4.5 LTS or Unity 2022.3 LTS. The preset
+gives the file that program's axes, lengths in metres there, and the FBX version it reads. On Windows
+the preset and the **Custom FBX** tick are in the Save As dialog; elsewhere a small dialog asks for them
+first. A **custom FBX** is one the program reads all of with its default import settings:
+
+- the names are ones it keeps, each used once;
+- metallic, roughness, opacity and glass are written as each program reads them;
+- hidden bodies are in the file, and hidden;
+- folders are objects, and the sketches and pictures the view shows come along, sketch curves as thin tubes.
+
+Curved faces are written as a mesh. The history and the dimensions are not written. A window lists what
+the file could not hold as the design has it. In `file.export` these are `fbx_preset` and `fbx_custom`;
+without a preset the file is a version 7.4 one with Y up, for any program. Blender 4.5's older FBX
+importer, which reads dropped files, shows glass as a see-through surface; the newer, experimental one reads
+it as glass.
 
 An IGES file can hold only ASCII characters in names. In the name of a body or a sketch, any other
 character, such as `ä` or `板`, is written as `_`, and a number is added when another body or sketch already
@@ -305,13 +321,19 @@ and references to other files are left out with a warning.
 An FBX, Blender or Unity file comes in the same way: its objects become nested components, and each
 visible mesh a mesh body for each material on it. A closed mesh that would be open when cut up by
 material stays one body, ready to print, in the look that covers most of it, with a warning. The file's
-own unit and axes are used. A Unity package or project brings in its scenes; one without a scene brings
-in its prefabs and models. Open a `.unity` or `.prefab` file where it is in its project, as it only names
-the models it shows; the ones inside its FBX files are read from there. Shape keys (blend shapes) are
+own unit and axes are used. Shape keys (blend shapes) are
 built at the weights the file has them at. Bones, animation, cameras and lights are left out, and a
 Blender object comes in without its modifiers: apply them in Blender first. A design has no place for
 images on a mesh, for texture coordinates or for hidden objects, so these are left out with a warning. To
 keep them, convert the file instead.
+
+A Unity package (`.unitypackage`) or project holds many models, so a window asks which to import. Open the
+package, a `.unity` or `.prefab` file where it is in its project, or the project's folder with **File → Open
+Unity Project**. **Project** lists its files, prefabs and meshes before scenes; **Hierarchy** lists the
+objects of a scene or prefab. Tick the models, then choose **A new tab each** or **One tab**. The models a
+prefab uses are read from the project's own files, such as FBX. `file.unity_contents` lists the same, and
+`doc.open` and `file.insert_unity` take the chosen ones in `models`. Without a choice they read the
+prefabs, models and meshes that no other prefab uses, or the scenes when there are none.
 
 `file.convert` writes one 3D file as another without opening it in the design. Between FBX, Blender, Unity,
 GLB and OBJ it keeps the meshes with their texture coordinates and colours, the shape keys, the materials
