@@ -54,6 +54,8 @@ mod open_documents;
 mod open_with;
 mod openaxis;
 mod own_runner;
+#[cfg(target_os = "windows")]
+mod save_with;
 mod settings_file;
 mod single_instance;
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
@@ -73,6 +75,8 @@ use solidcraft_ui_egui::recovery_ui::Startup;
 use solidcraft_ui_egui::save_job::SaveAsEnd;
 use solidcraft_ui_egui::starting::{Poll, Worker};
 use solidcraft_ui_egui::{OpenFilter, Services, SolveApp};
+#[cfg(target_os = "windows")]
+use solidcraft_ui_egui::{SaveChoices, SavedAs};
 
 /// Windows: put the restored window back inside the monitor's work area if it is out of reach
 /// (a gone monitor, another scale, a taskbar edge). Sizes are in points, the work area in pixels.
@@ -1370,6 +1374,8 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
     let (open_folder, many_folder, file_folder, save_folder, browse_folder) =
         (folder.clone(), folder.clone(), folder.clone(), folder.clone(), folder.clone());
     let (files_folder, folders_folder, ended_folder) = (folder.clone(), folder.clone(), folder.clone());
+    #[cfg(target_os = "windows")]
+    let (owner, choices_parent, choices_folder) = (save_with::owner(native_window), parent.clone(), folder.clone());
     #[cfg(target_os = "macos")]
     let any_folder = folder.clone();
     Services {
@@ -1463,11 +1469,39 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
                 // A folder named by the user (an SDF model): no filter, so nothing is appended.
                 dialog
             } else {
-                dialog.add_filter("File", exts)
+                // Windows puts the chosen type's extension on the name, so there each has its own.
+                let filters = io::formats::export_save_filters(name, exts, cfg!(target_os = "windows"));
+                filters.into_iter().fold(dialog, |dialog, (label, exts)| dialog.add_filter(label, &exts))
             };
             let future = dialog.save_file();
             let folder = save_folder.clone();
             Box::pin(async move { folder.answer(kind, future.await) })
+        })),
+        #[cfg(not(target_os = "windows"))]
+        pick_save_with: None,
+        #[cfg(target_os = "windows")]
+        pick_save_with: Some(Box::new(move |name: &str, exts: &[&str], choices: &SaveChoices| {
+            let kinds = io::formats::export_save_filters(name, exts, true);
+            let request = solidcraft_save_dialog::Request {
+                owner,
+                folder: choices_folder.folder_for(DialogKind::Export, std::path::Path::is_dir),
+                name: name.to_string(),
+                kinds: kinds.into_iter().filter_map(|(label, exts)| Some((label, exts.first()?.to_string()))).collect(),
+                presets: (choices.list.clone(), choices.options.clone(), choices.chosen),
+                custom: (choices.tick.clone(), choices.ticked),
+            };
+            let (folder, chosen, ticked) = (choices_folder.clone(), choices.chosen, choices.ticked);
+            // Should Windows refuse the controls, the plain dialog, with the choices as they were.
+            let plain = folder.start(DialogKind::Export, choices_parent.clone()).set_file_name(name);
+            Box::pin(async move {
+                match save_with::pick(request).await {
+                    Ok(answer) => answer.map(|a| {
+                        folder.picked(DialogKind::Export, &a.path);
+                        SavedAs { path: a.path.to_string_lossy().into_owned(), chosen: a.preset, ticked: a.custom }
+                    }),
+                    Err(_) => folder.answer(DialogKind::Export, plain.save_file().await).map(|path| SavedAs { path, chosen, ticked }),
+                }
+            })
         })),
         save_as_ended: Some(Box::new(move |end| ended_folder.save_as_ended(end))),
         graphics_adapters: Vec::new(),

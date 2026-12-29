@@ -758,6 +758,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             UrdfExport(crate::dialogs_urdf::UrdfExport),
             /// File › Export SDF Model… (`dialogs_sdf`).
             SdfExport(crate::dialogs_sdf::SdfExport),
+            /// What an FBX file is for, where the Save dialog can't ask it (`fbx_export`).
+            FbxExport(crate::fbx_export::FbxExport),
             StepExport {
                 named_selections: bool,
                 /// Write the GD&T and dimensions on the model (`pmi`).
@@ -5589,6 +5591,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::SaveMesh(_) => "SAVE AS MESH",
         Kind::UrdfExport(_) => "Export URDF",
         Kind::SdfExport(_) => "cmd.file.export_sdf",
+        Kind::FbxExport(_) => "fbx_export.title",
         Kind::StepExport { .. } => "cmd.file.export_step",
         Kind::IgesExport { .. } => "iges_export.title",
         Kind::Package(_) => "cmd.file.package",
@@ -8775,6 +8778,7 @@ pub(crate) fn action_labels(kind: &Kind) -> (&'static str, &'static str) {
         Kind::SaveMesh(k) => (crate::dialogs_save_mesh::button(k), "Cancel"),
         Kind::UrdfExport(_) => ("Export URDF…", "Cancel"),
         Kind::SdfExport(_) => ("Export SDF Model…", "Cancel"),
+        Kind::FbxExport(_) => ("fbx_export.button", "Cancel"),
         Kind::StepExport { .. } => ("Export STEP…", "Cancel"),
         Kind::IgesExport { .. } => ("iges_export.button", "Cancel"),
         Kind::Package(_) => ("package.button", "Cancel"),
@@ -9064,6 +9068,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         Kind::ModelGdt(k) => !k.placing(&d.inputs),
         Kind::StepExport { .. } => crate::toolbar::FileAction::Export("step").enabled(app),
         Kind::IgesExport { .. } => crate::toolbar::FileAction::Export("igs").enabled(app),
+        Kind::FbxExport(_) => crate::toolbar::FileAction::Export("fbx").enabled(app),
         Kind::Split { trim: true, .. } => apply_commands(app, &d).is_ok() && app.preview.error.is_none(),
         // OK waits for values the engine takes; the drawing says why it does not.
         Kind::ShaftSpline(_) => built.unwrap_or_else(|| apply_commands(app, &d).is_ok()),
@@ -9175,7 +9180,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let icon = spec.as_ref().map_or("", |s| s.icon);
     let label = spec.as_ref().map_or(heading.as_str(), |s| tr(s.label));
     // `file.export` writes every format, so the command's name does not say this is IGES.
-    let label = if d.editing.is_some() || matches!(d.kind, Kind::IgesExport { .. }) { heading.as_str() } else { label };
+    let label = if d.editing.is_some() || matches!(d.kind, Kind::IgesExport { .. } | Kind::FbxExport(_)) { heading.as_str() } else { label };
     let header = ToolHeader { icon, title: label };
     let host = ToolHost::new(panel, header, actions, drag_key, moved, docked).session("tool", d.opened);
     let window = host.panel.window(ctx);
@@ -11256,6 +11261,9 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
     }
     if let Kind::SdfExport(f) = &d.kind {
         return crate::dialogs_sdf::run(app, f);
+    }
+    if let Kind::FbxExport(f) = &d.kind {
+        return crate::fbx_export::run(app, f);
     }
     let export = match d.kind {
         Kind::StepExport { .. } => Some("step"),
@@ -14124,6 +14132,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         Kind::SaveMesh(k) => return crate::dialogs_save_mesh::commands_in(app, k, &d.inputs),
         Kind::UrdfExport(_)
         | Kind::SdfExport(_)
+        | Kind::FbxExport(_)
         | Kind::StepExport { .. }
         | Kind::IgesExport { .. }
         | Kind::Package(_)

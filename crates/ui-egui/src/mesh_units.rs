@@ -152,7 +152,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         ui_kit::Action::Ok => {
             app.mesh_units = None;
             match &ask.picked {
-                Some(picked) => answered(app, picked, requests(&ask)),
+                Some(picked) => answered(app, picked, requests(&ask).into_iter().map(|r| vec![r]).collect()),
                 None => {
                     for request in requests(&ask) {
                         let _ = file_load::begin_request(app, request);

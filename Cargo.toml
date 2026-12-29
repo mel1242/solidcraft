@@ -70,6 +70,7 @@ solidcraft-format = { path = "crates/format" }
 solidcraft-io = { path = "crates/io", default-features = false }
 # Scene files of other 3D programs (FBX, Blender, Unity) as plain data
 solidcraft-scene-files = { path = "crates/scene-files" }
+solidcraft-save-dialog = { path = "crates/save-dialog" }
 # FreeCAD, Rhino, OpenUSD and IGES read through cadmpeg (RFC 0021)
 # Without its default `cadir` (exact shapes through solidcore-cadir): solidcraft-io's `cadir` turns
 # it on, and the app roots turn that on, so the kernel stub build can leave it out.
@@ -330,6 +331,8 @@ wasmtime = { version = "48.0.12", default-features = false }
 wat = "1"
 web-sys = "0.3"
 winapi-util = "0.1.11"
+# The Save As dialog with controls of its own (crates/save-dialog); already in the tree through wgpu.
+windows = "0.62"
 windows-sys = "0.61"
 winit = { version = "0.30", default-features = false }
 winreg = "0.56"

@@ -44,6 +44,32 @@ impl OpenFilter {
     }
 }
 
+/// What a Save dialog asks beside the file's name and type, where the host's has a place for it: a
+/// list to choose one of, and a tick.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SaveChoices {
+    /// The list's label.
+    pub list: String,
+    pub options: Vec<String>,
+    /// The option chosen as the dialog opens.
+    pub chosen: usize,
+    /// The tick's label.
+    pub tick: String,
+    pub ticked: bool,
+}
+
+/// The answer of a Save dialog that asked [`SaveChoices`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedAs {
+    pub path: String,
+    /// The option chosen in the list.
+    pub chosen: usize,
+    pub ticked: bool,
+}
+
+/// [`FilePickerFuture`] for a Save dialog that asks [`SaveChoices`].
+pub type SavedAsFuture = Pin<Box<dyn Future<Output = Option<SavedAs>>>>;
+
 /// A host picker answer: a selected path, or `None` when cancelled.
 pub type FilePickerFuture = Pin<Box<dyn Future<Output = Option<String>>>>;
 /// A host picker answer for several files: the selected paths, none when cancelled.
@@ -179,6 +205,25 @@ impl SolveApp {
         *self.services.save_dialog_own.borrow_mut() = self.session.path.iter().chain(self.session.drawing_files.values()).cloned().collect();
         let name = offered_file_name(name, cfg!(windows));
         self.begin_picker(|services| services.pick_save.as_ref().map(|pick| pick(&name, extensions)), Box::new(complete));
+    }
+
+    /// [`Self::pick_save`] with `choices` in the dialog, where the host has one that takes them.
+    pub(crate) fn pick_save_with(
+        &mut self,
+        name: &str,
+        extensions: &[&str],
+        choices: &SaveChoices,
+        complete: impl FnOnce(&mut SolveApp, Option<SavedAs>) + 'static,
+    ) {
+        if self.file_picker_busy() {
+            return;
+        }
+        let name = offered_file_name(name, cfg!(windows));
+        match guard_picker(|| self.services.pick_save_with.as_ref().map(|pick| pick(&name, extensions, choices))) {
+            Ok(Some(future)) => self.begin_guarded_picker(Ok(future), complete),
+            Ok(None) => complete(self, None),
+            Err(()) => self.begin_guarded_picker::<Option<SavedAs>>(Err(()), complete),
+        }
     }
 
     /// Ask for a program (a slicer). Without a host dialog, the answer is a cancel.

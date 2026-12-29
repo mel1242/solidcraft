@@ -795,6 +795,10 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     rows.push(row("new_assembly", tr!(app, "ui.new_assembly"), "", "new", FileAction::NewAssembly.enabled(app)));
     rows.push(row("new_drawing_file", &format!("{}…", tr!(app, "ui.new_drawing_file")), "", "new", FileAction::NewDrawingFile.enabled(app)));
     rows.push(row("open", &format!("{}…", tr!(app, "ui.open")), &open_key, "open", true));
+    // A project is a folder, which the Open dialog has no way to take.
+    if app.services.pick_folder.is_some() {
+        rows.push(row("open_unity_project", tr!(app, "file_menu.open_unity_project"), "", "open", true));
+    }
     let mut recent: Vec<Item> = app
         .home
         .recent
@@ -1011,6 +1015,7 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
         "new_assembly" => FileAction::NewAssembly.run(app),
         "new_drawing_file" => FileAction::NewDrawingFile.run(app),
         "open" => FileAction::Open.run(app),
+        "open_unity_project" => crate::unity_import::pick_project(app),
         "clear_recent" => FileAction::ClearRecent.run(app),
         "file.insert_step" => FileAction::Command("file.insert_step").run(app),
         "file.insert_mesh" => FileAction::Command("file.insert_mesh").run(app),
@@ -1285,6 +1290,15 @@ pub(crate) fn export(app: &mut SolveApp, ext: &str) {
         // (`dialogs_sdf`). The model is the assembly as a simulator moves it: a link per placement
         // and the joints between them (`kinematics`), every copy of a sub-assembly with its own.
         "sdf" => crate::dialogs_sdf::open(app),
+        // FBX asks which program it is for, in the Save dialog or before it.
+        "fbx" => {
+            let name = export_filename(app, ext);
+            let mut params = json!({"hierarchy": app.preferences.glb_export_hierarchy});
+            if app.preferences.export_visible_only {
+                params["visible_only"] = json!(true);
+            }
+            crate::fbx_export::export(app, &name, &["fbx"], params, true);
+        }
         _ => export_as(app, ext, None),
     }
 }
@@ -1483,6 +1497,8 @@ pub(crate) fn exported_design(app: &mut SolveApp, path: &str, result: &Value, vi
         app.messages.push(&text, false, crate::now_ms());
     }
     let shown = crate::display_user_path(path);
+    let lines = warnings.iter().map(|warning| language.diagnostic(warning)).collect();
+    crate::export_report::offer(app, path, result.get("format").and_then(Value::as_str), lines);
     let mut line = if let Some(first) = warnings.first() {
         tr!(language, "ui.exported_with_warnings", path = &shown, count = &warnings.len().to_string(), warning = &language.diagnostic(first))
     } else {

@@ -60,6 +60,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("3dx-client", Class::Standalone),
     // security-scoped bookmarks for the Mac App Store build (no workspace dependencies; #26091)
     ("bookmarks", Class::Standalone),
+    // Windows' Save As dialog with a list and a tick in it (no workspace dependencies)
+    ("save-dialog", Class::Standalone),
     // the profiler: timed spans for every layer, the kernel's calls to commands (no workspace dependencies)
     ("profile", Class::Standalone),
     // a saved design's picture and summary for file browsers, read without the kernel (no workspace dependencies)

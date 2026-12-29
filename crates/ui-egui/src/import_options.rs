@@ -283,7 +283,8 @@ pub struct Picked {
 enum PickedFile {
     /// Waiting for its answer.
     Asked,
-    Ready(Box<file_load::Request>),
+    /// What opens it: one request, or one for each model chosen in it.
+    Ready(Vec<file_load::Request>),
     /// Its question was given up: it does not open.
     Cancelled,
     /// An importer plugin's form took it, and opens it itself.
@@ -324,12 +325,16 @@ pub(crate) fn open_several(app: &mut SolveApp, paths: Vec<String>) {
             }
             meshes.push((i, path));
             files.push(PickedFile::Asked);
+        } else if !plugin && let Some(mut ask) = crate::unity_import::question(app, &path, false) {
+            ask.picked = Some(Picked { pick: id, files: vec![i] });
+            prompts.push(Some(Prompt::Unity(ask)));
+            files.push(PickedFile::Asked);
         } else if !plugin && let Some(mut ask) = question(app, &path, false, false) {
             ask.picked = Some(Picked { pick: id, files: vec![i] });
             prompts.push(Some(Prompt::Options(ask)));
             files.push(PickedFile::Asked);
         } else {
-            files.push(PickedFile::Ready(Box::new(file_load::open_request(app, &path))));
+            files.push(PickedFile::Ready(vec![file_load::open_request(app, &path)]));
         }
     }
     let (at, meshes): (Vec<usize>, Vec<String>) = meshes.into_iter().unzip();
@@ -343,14 +348,21 @@ pub(crate) fn open_several(app: &mut SolveApp, paths: Vec<String>) {
     open_ready(app, id);
 }
 
-/// The answer to a question about files of a pick: the requests that open them, in the order of
+/// Opens each of `requests` in a tab of its own, in their order, as files picked together open.
+pub(crate) fn open_requests(app: &mut SolveApp, requests: Vec<file_load::Request>) {
+    let id = app.open_picks.last().map_or(0, |p| p.id.wrapping_add(1));
+    app.open_picks.push(Pick { id, files: vec![PickedFile::Ready(requests)], done: 0, next_at: None });
+    open_ready(app, id);
+}
+
+/// The answer to a question about files of a pick: the requests that open each, in the order of
 /// `picked`, or none when it was given up.
-pub(crate) fn answered(app: &mut SolveApp, picked: &Picked, requests: Vec<file_load::Request>) {
+pub(crate) fn answered(app: &mut SolveApp, picked: &Picked, requests: Vec<Vec<file_load::Request>>) {
     if let Some(pick) = app.open_picks.iter_mut().find(|p| p.id == picked.pick) {
         let mut requests = requests.into_iter();
         for i in &picked.files {
             if let Some(file) = pick.files.get_mut(*i) {
-                *file = requests.next().map_or(PickedFile::Cancelled, |r| PickedFile::Ready(Box::new(r)));
+                *file = requests.next().map_or(PickedFile::Cancelled, PickedFile::Ready);
             }
         }
     }
@@ -362,24 +374,25 @@ fn open_ready(app: &mut SolveApp, id: u64) {
     let Some(i) = app.open_picks.iter().position(|p| p.id == id) else { return };
     let mut pick = app.open_picks.remove(i);
     while let Some(file) = pick.files.get_mut(pick.done) {
-        let request = match std::mem::replace(file, PickedFile::Cancelled) {
+        let requests = match std::mem::replace(file, PickedFile::Cancelled) {
             PickedFile::Asked => {
                 *file = PickedFile::Asked;
                 app.open_picks.insert(i, pick);
                 return;
             }
-            PickedFile::Cancelled => None,
-            PickedFile::Elsewhere => Some(None),
-            PickedFile::Ready(request) => Some(Some(request)),
+            PickedFile::Cancelled => Vec::new(),
+            PickedFile::Elsewhere => vec![None],
+            PickedFile::Ready(requests) => requests.into_iter().map(Some).collect(),
         };
         pick.done += 1;
-        let Some(request) = request else { continue };
-        let first_at = app.docs.active + usize::from(!crate::documents::can_replace_blank_on_adopt(app));
-        let at = pick.next_at.replace(pick.next_at.unwrap_or(first_at).saturating_add(1));
-        if let Some(mut request) = request {
-            request.new_tab_at = at;
-            if let Err(error) = file_load::begin_request(app, *request) {
-                app.set_localized_status(error, true);
+        for request in requests {
+            let first_at = app.docs.active + usize::from(!crate::documents::can_replace_blank_on_adopt(app));
+            let at = pick.next_at.replace(pick.next_at.unwrap_or(first_at).saturating_add(1));
+            if let Some(mut request) = request {
+                request.new_tab_at = at;
+                if let Err(error) = file_load::begin_request(app, request) {
+                    app.set_localized_status(error, true);
+                }
             }
         }
     }
@@ -389,6 +402,7 @@ fn open_ready(app: &mut SolveApp, id: u64) {
 pub(crate) enum Prompt {
     Mesh(crate::mesh_units::Ask),
     Options(Ask),
+    Unity(crate::unity_import::Ask),
 }
 
 pub(crate) fn enqueue(app: &mut SolveApp, prompt: Prompt) {
@@ -398,12 +412,13 @@ pub(crate) fn enqueue(app: &mut SolveApp, prompt: Prompt) {
 
 /// Show the next file only when neither dialog is active.
 fn next_prompt(app: &mut SolveApp) {
-    if app.import_options.is_some() || app.mesh_units.is_some() {
+    if app.import_options.is_some() || app.mesh_units.is_some() || app.unity_import.is_some() {
         return;
     }
     match app.import_options_waiting.pop_front() {
         Some(Prompt::Mesh(ask)) => app.mesh_units = Some(ask),
         Some(Prompt::Options(ask)) => app.import_options = Some(ask),
+        Some(Prompt::Unity(ask)) => app.unity_import = Some(ask),
         None => {}
     }
 }
@@ -509,7 +524,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             // A refused insert says why: the browser refuses a board whose design is gone, and the
             // request has no reply channel to carry it (#26309).
             if let Some(picked) = &ask.picked {
-                answered(app, picked, vec![r]);
+                answered(app, picked, vec![vec![r]]);
             } else if let Err(error) = file_load::begin_request(app, r) {
                 app.set_localized_status(error, true);
             }

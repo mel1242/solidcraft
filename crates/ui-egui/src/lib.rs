@@ -302,6 +302,7 @@ mod copy_read_audit_tests;
 #[cfg(test)]
 mod edit_value_selected_tests;
 mod export_name;
+mod export_report;
 mod expression_complete;
 #[cfg(test)]
 mod extrude_auto_to_object_tests;
@@ -311,6 +312,7 @@ mod extrude_face_snap;
 #[cfg(test)]
 mod extrude_new_sketch_tests;
 mod extrude_preview;
+mod fbx_export;
 mod file_kind_start;
 mod file_load;
 mod file_picker;
@@ -321,7 +323,7 @@ mod history_off_thread_tests;
 mod insert_design_ahead_tests;
 mod move_preview;
 pub use file_load::running_summary as file_load_running_summary;
-pub use file_picker::{FilePickerFuture, FilesPickerFuture, OpenFilter};
+pub use file_picker::{FilePickerFuture, FilesPickerFuture, OpenFilter, SaveChoices, SavedAs, SavedAsFuture};
 #[cfg(test)]
 mod blend_arrow_tests;
 #[cfg(test)]
@@ -565,8 +567,9 @@ pub use solidcraft_ui_kit as ui_kit;
 #[cfg(test)]
 mod ui_kit_guard_tests;
 pub(crate) mod undo_merge;
-pub mod update;
 #[cfg(feature = "usage-stats")]
+mod unity_import;
+pub mod update;
 pub mod usage_stats;
 mod value_step;
 pub(crate) mod view_angles;
@@ -884,6 +887,9 @@ pub struct Services {
     /// host has no such dialog.
     pub pick_program: Option<Box<dyn Fn(&str) -> FilePickerFuture>>,
     pub pick_save: Option<Box<dyn Fn(&str, &[&str]) -> FilePickerFuture>>,
+    /// [`Self::pick_save`] with a list and a tick in the dialog. `None`: the host's dialogs have no
+    /// place for them, and the app asks for the two itself.
+    pub pick_save_with: Option<Box<dyn Fn(&str, &[&str], &SaveChoices) -> SavedAsFuture>>,
     /// The files of the design [`Self::pick_save`] is asked for (its own and its drawings'),
     /// written just before the call. A host with no dialog to ask before a file is replaced, the
     /// browser's storage, replaces only these.
@@ -1131,6 +1137,8 @@ pub struct SolveApp {
     pub(crate) workshop: workshop::State,
     /// What an importer plugin could not carry over from the file it just opened.
     pub(crate) import_report: Option<import_report::Shown>,
+    /// What an exported FBX, Blender or Unity file leaves out, while the window lists it.
+    pub(crate) export_report: Option<export_report::ExportReport>,
     /// A Save or Save As being written on a worker (see [`save_job`]).
     saving: Option<save_job::Saving>,
     /// The agent's `engine.batch` being run, while it runs, when the save it ends with may be
@@ -1385,6 +1393,8 @@ pub struct SolveApp {
     pub import_options: Option<import_options::Ask>,
     /// Files waiting for the current import dialog, in the order they were received.
     pub(crate) import_options_waiting: std::collections::VecDeque<import_options::Prompt>,
+    /// A Unity package or project whose models are being chosen.
+    pub(crate) unity_import: Option<unity_import::Ask>,
     /// The picks of several files in File > Open that wait for a file's answer.
     pub(crate) open_picks: Vec<import_options::Pick>,
     /// A linked design waiting for the configuration chosen in its saved file.
@@ -1767,6 +1777,7 @@ impl SolveApp {
             plugin_updates: Default::default(),
             workshop: Default::default(),
             import_report: None,
+            export_report: None,
             saving: None,
             batch_save_caller: None,
             also_exports: Vec::new(),
@@ -1888,6 +1899,7 @@ impl SolveApp {
             revision_dialog: None,
             import_options: None,
             import_options_waiting: Default::default(),
+            unity_import: None,
             open_picks: Vec::new(),
             insert_design_options: None,
             insert_design_keeps_components: false,
@@ -6128,6 +6140,7 @@ impl SolveApp {
         }
         let import = solidcraft_engine::io::is_step_path(path)
             || solidcraft_engine::io::is_mesh_path(path)
+            || solidcraft_engine::io::scene_files::is_unity_project(path)
             || solidcraft_engine::io::is_point_cloud_path(path)
             || solidcraft_engine::cmd::drawing_import_command(path).is_some();
         let joins = !self.session.doc.features.is_empty() || !self.session.doc.point_clouds.is_empty();
@@ -6195,6 +6208,7 @@ impl SolveApp {
         self.mesh_units.is_some()
             || self.import_options.is_some()
             || !self.import_options_waiting.is_empty()
+            || self.unity_import.is_some()
             || !self.plugin_menu.dialogs.is_empty()
             || self.file_load.has_refusal()
             || self.plugin_install.ask.is_some()
@@ -7356,6 +7370,7 @@ impl SolveApp {
         file_load::show(self, ui.ctx());
         // A file's import options are asked on Home too, where Open and Import start.
         import_options::show(self, ui.ctx());
+        unity_import::show(self, ui.ctx());
         insert_design_options::show(self, ui.ctx());
         revision_dialog::show(self, ui.ctx());
         parts_gallery::show(self, ui.ctx());
@@ -7461,6 +7476,7 @@ impl SolveApp {
         plugin_install::show(self, ui.ctx());
         workshop::show(self, ui.ctx());
         import_report::show(self, ui.ctx());
+        export_report::show(self, ui.ctx());
         linked_source::show_copies(self, ui.ctx());
         joint_handles::show_warning(self, ui.ctx());
         toolbar::command_search(self, ui.ctx());

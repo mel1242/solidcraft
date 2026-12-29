@@ -6735,6 +6735,7 @@ dependencies = [
  "solidcraft-gpu",
  "solidcraft-look",
  "solidcraft-mcp",
+ "solidcraft-save-dialog",
  "solidcraft-space-mouse",
  "solidcraft-theme",
  "solidcraft-ui-egui",
@@ -7508,11 +7509,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcraft-save-dialog"
+version = "0.77.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
 name = "solidcraft-scene-files"
 version = "0.77.0"
 dependencies = [
  "cad-geom",
- "cad-values",
  "flate2",
  "ruzstd",
  "serde_json",

@@ -261,6 +261,7 @@ impl Request {
                 params.insert("set".into(), json!(self.path));
                 ("file.insert_gerber", Value::Object(params))
             }
+            Kind::Insert if self.options.contains_key("models") => ("file.insert_unity", self.params()),
             Kind::Insert if self.mesh || solidcraft_engine::io::is_mesh_path(&self.path) => ("file.insert_mesh", self.params()),
             Kind::Insert if solidcraft_engine::io::is_point_cloud_path(&self.path) => ("pointcloud.insert", self.params()),
             Kind::Insert => (insert_command(&self.path), self.params()),
@@ -910,6 +911,10 @@ impl SolveApp {
 pub fn begin(app: &mut SolveApp, path: &str, insert: bool) {
     // Only interactive entry points ask for options. MCP and scripts use begin_request directly.
     if !insert && crate::plugin_menu::offer_import(app, path) {
+        return;
+    }
+    // A Unity package or project: which of its models (`crate::unity_import`).
+    if crate::unity_import::ask(app, path, insert) {
         return;
     }
     // An STL or OBJ file states no unit: ask which, then import (see `crate::mesh_units`).
